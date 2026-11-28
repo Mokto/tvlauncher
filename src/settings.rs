@@ -20,6 +20,7 @@ pub enum Act {
     Youtube,
     Plex,
     PlexApp,
+    Discovery(crate::discovery::Service),
     /// Whether Jellyfin titles play in the launcher's own player.
     JfPlayer,
     /// The language films start in, how their subtitles start, and the subtitles' language.

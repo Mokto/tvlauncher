@@ -8,5 +8,7 @@ dist/
 plex.json
 iptv.json
 profiles.json
+discovery.json
+discovery-hidden.json
 profiles/
 rustc-ice-*.txt

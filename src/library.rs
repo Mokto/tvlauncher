@@ -131,6 +131,12 @@ pub struct Title {
     pub key: Option<String>,
 }
 
+impl Title {
+    pub fn played(&self) -> bool {
+        self.played
+    }
+}
+
 pub enum Got {
     Views(Vec<View>),
     Titles(String, Vec<Title>, Source),

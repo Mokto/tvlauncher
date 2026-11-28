@@ -9,6 +9,7 @@ mod avatars;
 mod compat;
 mod data;
 mod detail;
+mod discovery;
 mod ff;
 mod film;
 mod gfx;
@@ -285,7 +286,7 @@ fn key_event(k: char) -> Event {
         'D' => K_DOWN,
         'O' | 'H' => K_RETURN,
         'M' => K_M,
-        'a'..='z' | '0'..='9' | ' ' | '.' | ':' => k as i32,
+        'a'..='z' | '0'..='9' | ' ' | '.' | ':' | '/' | '@' => k as i32,
         _ => K_ESCAPE,
     };
     let mut e = Event::new(KEYDOWN);
