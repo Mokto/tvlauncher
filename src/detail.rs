@@ -155,6 +155,8 @@ pub enum Act {
     Mark(String, bool),
     /// Open the page of this title (a related one).
     Open(String),
+    Discover,
+    Track,
 }
 
 fn json(b: Vec<u8>) -> Result<Value, String> {
@@ -1354,6 +1356,7 @@ const LOGO_BOTTOM: f32 = 560.0;
 const Y_LINE: f32 = 590.0;
 const Y_SCORE: f32 = 642.0;
 const Y_OVERVIEW: f32 = 692.0;
+const OVERVIEW_W: u32 = 1000;
 const Y_META: f32 = 816.0;
 const Y_BUTTONS: f32 = 870.0;
 const BTN_H: f32 = 72.0;
@@ -1473,6 +1476,8 @@ pub struct Page {
     expanded: bool,
     /// The tabs or the cog have the focus: the page shows none.
     pub away: bool,
+    discover: bool,
+    track: bool,
     buttons: Vec<Btn>,
     tex: Texts,
     eps_tex: HashMap<(usize, usize), EpTex>,
@@ -1530,6 +1535,8 @@ impl Page {
             pop: 1.0,
             expanded: false,
             away: false,
+            discover: false,
+            track: false,
             buttons: vec![],
             tex: Texts::default(),
             eps_tex: HashMap::new(),
@@ -1541,6 +1548,20 @@ impl Page {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn enable_discovery(&mut self, discover: bool, track: bool) {
+        self.discover = discover;
+        self.track = track;
+    }
+
+    pub fn discover_title(&self) -> Option<(crate::discovery::Key, &str)> {
+        let key = self
+            .info
+            .as_ref()
+            .and_then(|i| i.key.as_deref())
+            .or(self.title.key.as_deref())?;
+        Some((crate::discovery::Key::library(key)?, &self.title.name))
     }
 
     /// Asks the server again (after a film was played, its resume point moved).
@@ -1737,6 +1758,24 @@ impl Page {
             ),
             act: Act::Mark(self.id.clone(), !played),
         });
+        if self.discover_title().is_some() {
+            if self.discover {
+                b.push(Btn {
+                    icon: Icon::Search,
+                    label: g.text(g.f_menu, "More like this", 0),
+                    caption: None,
+                    act: Act::Discover,
+                });
+            }
+            if self.track {
+                b.push(Btn {
+                    icon: Icon::Check,
+                    label: g.text(g.f_menu, "Watch history", 0),
+                    caption: None,
+                    act: Act::Track,
+                });
+            }
+        }
         self.buttons = b;
         self.btn = self.btn.min(self.buttons.len().saturating_sub(1));
     }
@@ -1750,7 +1789,7 @@ impl Page {
         };
         let Some(i) = &self.info else {
             x.line = opt(g.f_sub, &t.meta, 0);
-            x.overview = opt(g.f_sub, &clip(&t.overview, 210), 1000);
+            x.overview = opt(g.f_sub, &clip(&t.overview, 210), OVERVIEW_W);
             self.tex = x;
             return;
         };
@@ -1775,7 +1814,7 @@ impl Page {
         } else {
             &i.overview
         };
-        x.overview = opt(g.f_sub, &clip(overview, 210), 1000);
+        x.overview = opt(g.f_sub, &clip(overview, 210), OVERVIEW_W);
         let sound = if i.series { "" } else { i.streams.sound.as_str() };
         let meta: Vec<&str> = [i.date.as_str(), i.length.as_str(), sound]
             .into_iter()
@@ -1791,8 +1830,10 @@ impl Page {
             .collect();
         for (label, names) in [("Directed by", i.directors.join(", ")), ("Starring", actors.join(", "))] {
             if !names.is_empty() {
+                let label = g.text(g.f_small, label, 0);
+                let width = W - 2.0 * MARGIN - OVERVIEW_W as f32 - 32.0 - texw(&label) - 12.0;
                 x.people
-                    .push((g.text(g.f_small, label, 0), g.text(g.f_label, &clip(&names, 56), 0)));
+                    .push((label, g.text(g.f_label, &clip(&names, 56), width as u32)));
             }
         }
         x.seasons = self.seasons.iter().map(|s| g.text(g.f_label, &s.name, 0)).collect();
@@ -2261,18 +2302,20 @@ impl Page {
         let y = if t.scores.is_empty() { Y_SCORE } else { Y_OVERVIEW };
         g.put(t.overview.as_ref(), MARGIN, y + dy, TEXT, a);
         g.put(t.meta.as_ref(), MARGIN, Y_META + dy, DIM, a);
-        let mut y = Y_BUTTONS - 4.0 + dy;
-        for (label, names) in &t.people {
-            let right = W - MARGIN;
-            g.put(names.as_ref(), right - texw(names), y, TEXT, a);
+        let mut bottom = Y_BUTTONS - 18.0 + dy;
+        for (label, names) in t.people.iter().rev() {
+            let h = texh(names).max(texh(label));
+            let y = bottom - h;
+            let x = W - MARGIN - texw(names);
+            g.put(names.as_ref(), x, y + (h - texh(names)) / 2.0, TEXT, a);
             g.put(
                 label.as_ref(),
-                right - texw(names) - 12.0 - texw(label),
-                y + (texh(names) - texh(label)) / 2.0,
+                x - 12.0 - texw(label),
+                y + (h - texh(label)) / 2.0,
                 DIM,
                 a,
             );
-            y += 42.0;
+            bottom = y - 10.0;
         }
         if let Some(n) = &self.note {
             g.put(Some(n), MARGIN, Y_BUTTONS + 16.0 + dy, DIM, a);

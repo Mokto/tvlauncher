@@ -1,5 +1,6 @@
 //! The launcher's state: rows of cards, focus, the options menu, and one frame of drawing.
 mod accounts;
+mod discover;
 mod search;
 use crate::avatars;
 use crate::data::{self, apply_debloat, boot_on, set_boot, Item, Kind, Luna, Prefs, Row, DEBLOAT};
@@ -69,6 +70,10 @@ fn row_height(row: usize) -> f32 {
 enum Opt {
     /// A choice of a title's page (see `detail`).
     Detail(detail::Act),
+    Discovery(discover::Action),
+    LinkDiscovery(crate::discovery::Service, bool),
+    UnlinkDiscovery(crate::discovery::Service),
+    CancelDiscoveryLink,
     Move,
     Hide,
     Show,
@@ -127,6 +132,7 @@ enum Ask {
     XtServer,
     XtUser(String),
     XtPass(String, String),
+    Discovery(discover::Link),
     Guide,
     TabName(String),
     NewProfile(Role),
@@ -302,6 +308,9 @@ pub struct App {
     search_f: bool,
     search_origin: (f32, f32),
     search: Option<search::Search>,
+    discovery: Option<discover::Discovery>,
+    seerr_linked: bool,
+    discovery_link: Option<Receiver<discover::Linked>>,
     tab_tex: HashMap<String, Option<Tex>>,
     /// Made when the first channel is played, and kept (see `player::Player`).
     player: Option<crate::player::Player>,
@@ -331,6 +340,9 @@ pub struct App {
 
 impl App {
     pub fn new(g: Rc<Gfx>, luna: Luna, win: *mut Opaque, wake: u32, profiles: Vec<Profile>) -> App {
+        for i in 0..profiles.len() {
+            crate::discovery::clear_legacy_cache(&profiles::data_root(&luna.root, i));
+        }
         let active = (profiles.len() == 1 && profiles[0].pin.is_empty()).then_some(0);
         Self::session(g, luna, win, wake, profiles, (active, None))
     }
@@ -368,6 +380,13 @@ impl App {
             Row::new("Apps"),
             Row::new("Inputs"),
         ];
+        let discovery_config = active
+            .filter(|&i| profiles[editing.unwrap_or(i)].role != Role::Kid)
+            .and_then(|_| crate::discovery::Config::load(&profile_root));
+        let seerr_linked = discovery_config.as_ref().is_some_and(|c| c.seerr.is_some());
+        let discovery = discovery_config
+            .filter(|_| editing.is_none())
+            .map(|config| discover::Discovery::new(profile_root.clone(), wake, config));
         let mut app = App {
             g,
             luna,
@@ -422,6 +441,9 @@ impl App {
             search_f: false,
             search_origin: (MARGIN, 76.0),
             search: None,
+            discovery,
+            seerr_linked,
+            discovery_link: None,
             tab_tex: HashMap::new(),
             player: None,
             tv_note: None,
@@ -493,6 +515,9 @@ impl App {
             app.load();
         }
         app.tab = app.landing_tab();
+        if app.editing.is_none() && app.tab == crate::discovery::TAB {
+            app.discover_refresh();
+        }
         app.pick_home_bg(true);
         if app.editing.is_some() {
             app.show_settings();
@@ -657,6 +682,8 @@ impl App {
             || self.tv_pending
             || self.rm_rx.is_some()
             || self.tv_info_rx.is_some()
+            || self.discovery.as_ref().is_some_and(discover::Discovery::busy)
+            || self.discovery_link.is_some()
             || matches!(&self.mode, Mode::Login(l) if l.busy())
     }
 
@@ -946,6 +973,7 @@ impl App {
                 let what = match (key.as_str(), plex) {
                     ("", _) => "Apps and Continue watching. Falls back to Home if no tabs are visible.",
                     ("tv", _) => "The live TV guide.",
+                    (crate::discovery::TAB, _) => "Recommendations and requests from Seerr.",
                     (_, true) => "A library on your Plex server.",
                     _ => "A library on your Jellyfin server.",
                 };
@@ -1006,11 +1034,14 @@ impl App {
                 .collect();
         };
         let kid = self.kid();
-        let (accounts, rows): (Vec<_>, Vec<_>) = jellyfin
+        let (mut accounts, rows): (Vec<_>, Vec<_>) = jellyfin
             .into_iter()
             .chain(plex)
             .filter(|e| !kid || !matches!(e.act, Act::JfApp | Act::PlexApp))
             .partition(|e| !matches!(e.act, Act::Watching(_)));
+        if !kid {
+            accounts.extend(self.discovery_entries());
+        }
         let playback = player
             .into_iter()
             .filter(|e| !kid || e.act != Act::JfPlayer)
@@ -1072,6 +1103,7 @@ impl App {
 
     /// A dialog is done: back to the settings page it was opened from, else to Home.
     fn close_dialog(&mut self) {
+        self.discovery_link = None;
         if self.active.is_none() {
             self.choose_profile(0, "");
         } else if self.in_settings {
@@ -1224,6 +1256,9 @@ impl App {
         if let Some(s) = &mut self.search {
             s.invalidate();
         }
+        if self.tab == crate::discovery::TAB || self.discovery.as_ref().is_some_and(discover::Discovery::related_open) {
+            self.filter_discovery();
+        }
     }
 
     /// How a title page of library `view` reaches its server.
@@ -1257,7 +1292,13 @@ impl App {
         };
         let pre = if lib.plex { library::PLEX } else { library::JELLYFIN };
         let root = self.profile_root.clone();
-        self.detail = Some(Box::new(detail::Page::new(backend, t, pre, src, self.wake, root)));
+        let mut page = detail::Page::new(backend, t, pre, src, self.wake, root);
+        if let Some(d) = &mut self.discovery {
+            d.clear_note();
+            page.enable_discovery(d.has_seerr(), d.has_watcharr());
+            d.refresh_history();
+        }
+        self.detail = Some(Box::new(page));
         if let Some(lib) = self.libs.iter_mut().find(|l| l.pages.contains_key(&self.tab)) {
             lib.asked.clear();
         }
@@ -1299,6 +1340,8 @@ impl App {
     /// What a title's page asked for.
     fn detail_act(&mut self, a: detail::Act) {
         match a {
+            detail::Act::Discover => self.more_like(),
+            detail::Act::Track => self.discover_track(),
             detail::Act::Play(spec) => {
                 if self.film(&spec) {
                     self.open_in_app();
@@ -1431,6 +1474,9 @@ impl App {
                 .flat_map(|l| &l.views)
                 .map(|v| (v.id.clone(), v.name.clone())),
         );
+        if self.seerr_linked {
+            v.push((crate::discovery::TAB.into(), "Discover".into()));
+        }
         if self.tv.is_some() {
             v.push(("tv".into(), "Live TV".into()));
         }
@@ -1730,6 +1776,8 @@ impl App {
             self.animating = false;
             return;
         }
+        self.discover_poll();
+        self.poll_discovery_link();
         if let Mode::Login(l) = &mut self.mode {
             if let Some(signed) = l.poll(&self.g) {
                 self.signed_in(signed);
@@ -2041,6 +2089,18 @@ impl App {
         {
             return s.draw(g);
         }
+        let discovery_active = !self.top() && matches!(self.mode, Mode::Browse);
+        if let Some(d) = self
+            .discovery
+            .as_mut()
+            .filter(|d| self.tab == crate::discovery::TAB || d.related_open())
+        {
+            d.draw(g, discovery_active);
+            if d.show_top() {
+                self.draw_top();
+            }
+            return self.draw_dialog();
+        }
         let glow = Color {
             r: self.glow[0] as u8,
             g: self.glow[1] as u8,
@@ -2132,7 +2192,12 @@ impl App {
 
         if let Some(p) = self.libs.iter_mut().find_map(|l| l.pages.get_mut(&self.tab)) {
             match &mut self.detail {
-                Some(d) => d.draw(g),
+                Some(d) => {
+                    d.draw(g);
+                    if let Some(discovery) = &self.discovery {
+                        discovery.draw_note(g);
+                    }
+                }
                 None => p.draw(g),
             }
             self.draw_top();
@@ -2504,6 +2569,12 @@ impl App {
     fn select_tab(&mut self, key: String) {
         if self.tab != key {
             self.tab = key;
+            if let Some(d) = &mut self.discovery {
+                d.clear_note();
+            }
+            if self.tab == crate::discovery::TAB {
+                self.discover_refresh();
+            }
             if let Some(lib) = self.libs.iter().find(|l| l.pages.contains_key(&self.tab)) {
                 let _ = lib.refresh.send(false);
             }
@@ -2634,6 +2705,7 @@ impl App {
                 return self.show_settings();
             }
             Act::None => return,
+            Act::Discovery(service) => return self.discovery_account(service),
             _ => {}
         }
         if let Some(i) = self.editing {
@@ -3008,6 +3080,10 @@ impl App {
                 return;
             }
             Opt::Detail(a) => return self.detail_act(a.clone()),
+            Opt::Discovery(a) => return self.discovery_action(a.clone()),
+            Opt::LinkDiscovery(service, jellyfin) => return self.link_discovery(*service, *jellyfin),
+            Opt::UnlinkDiscovery(service) => return self.save_discovery_link(*service, Ok(None)),
+            Opt::CancelDiscoveryLink => return self.close_dialog(),
             Opt::RefreshLib => {
                 for lib in &self.libs {
                     let _ = lib.refresh.send(true);
@@ -3107,7 +3183,14 @@ impl App {
         };
         let p = match pin {
             Some((i, len)) => Prompt::pin(&self.g, title, body, hint, self.profiles[i].avatar, len),
-            None => Prompt::new(&self.g, title, body, hint, text, matches!(ask, Ask::XtPass(..))),
+            None => Prompt::new(
+                &self.g,
+                title,
+                body,
+                hint,
+                text,
+                matches!(ask, Ask::XtPass(..) | Ask::Discovery(discover::Link::Password(..))),
+            ),
         };
         self.mode = Mode::Prompt(Box::new(p), ask);
     }
@@ -3125,6 +3208,7 @@ impl App {
             Ask::NewProfile(_) | Ask::ProfileName(_) | Ask::ProfilePin(_) | Ask::ConfirmPin(..) | Ask::Unlock(_) => {
                 return self.answer_account(ask, text)
             }
+            Ask::Discovery(step) => return self.answer_discovery_link(step, text),
             Ask::M3u if !text.is_empty() => self.set_tv(Some(iptv::Source::M3u(url(&text))), None),
             Ask::XtServer if !text.is_empty() => {
                 let user = match self.tv.as_ref().map(|t| &t.cfg.source) {
@@ -3224,7 +3308,7 @@ impl App {
                     self.mode,
                     Mode::Prompt(
                         _,
-                        Ask::XtPass(..) | Ask::ProfilePin(_) | Ask::ConfirmPin(..) | Ask::Unlock(_)
+                        Ask::XtPass(..) | Ask::Discovery(_) | Ask::ProfilePin(_) | Ask::ConfirmPin(..) | Ask::Unlock(_)
                     )
                 ) {
                     log(&format!("key sym={sym} wcode={wcode}"));
@@ -3264,6 +3348,12 @@ impl App {
         }
         let top = self.top();
         match &mut self.mode {
+            Mode::Browse
+                if self.discovery.as_ref().is_some_and(discover::Discovery::related_open)
+                    || (!top && self.tab == crate::discovery::TAB) =>
+            {
+                self.discover_input(dx, dy, ok, back)
+            }
             // The tabs or the cog over a title's page: Down or Back returns to the page, another tab closes it.
             Mode::Browse if self.detail.is_some() && top => {
                 let tab = self.tab.clone();
@@ -3598,6 +3688,9 @@ impl App {
         self.tabs_f = false;
         self.search_f = false;
         self.search = None;
+        if let Some(d) = &mut self.discovery {
+            d.close_related();
+        }
         self.tab = self.landing_tab();
         self.refresh_tv(false);
         self.load();

@@ -264,6 +264,90 @@ pub fn send(url: &str, post: Option<&str>, headers: &[(&str, String)], timeout: 
     })
 }
 
+pub(crate) fn authenticated_json(
+    method: minreq::Method,
+    url: &str,
+    mut headers: Vec<(&str, String)>,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let body = body.map(serde_json::Value::to_string);
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json".into()));
+    }
+    let (status, bytes) = if url.starts_with("https://") {
+        let verb = match method {
+            minreq::Method::Get => "GET",
+            minreq::Method::Post => "POST",
+            minreq::Method::Put => "PUT",
+            _ => return Err("Unsupported request method".into()),
+        };
+        let config = curl_config(url, "tvlauncher", &headers, body.as_deref(), 6);
+        let r = curl_with(&format!("{config}no-location\nrequest = \"{verb}\"\n"))
+            .map_err(|_| "Server unreachable".to_string())?;
+        (r.status, r.body)
+    } else {
+        let mut r = minreq::Request::new(method, url).with_timeout(6).with_max_redirects(0);
+        for (k, v) in headers {
+            r = r.with_header(k, v);
+        }
+        if let Some(body) = body {
+            r = r.with_body(body);
+        }
+        let r = r.send().map_err(|_| "Server unreachable".to_string())?;
+        (r.status_code as u16, r.into_bytes())
+    };
+    json_response(status, &bytes)
+}
+
+pub(crate) fn session_json(
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&serde_json::Value>,
+) -> Result<(serde_json::Value, Vec<(String, String)>), String> {
+    let body = body.map(serde_json::Value::to_string);
+    // minreq stores only one Set-Cookie header, but Seerr can send the session and CSRF cookies together.
+    let config = curl_config(url, "tvlauncher", headers, body.as_deref(), 6);
+    let r = curl_with(&format!("{config}no-location\ninclude\n")).map_err(|_| "Server unreachable".to_string())?;
+    let mut bytes = r.body.as_slice();
+    let mut cookies = Vec::new();
+    while bytes.starts_with(b"HTTP/") {
+        let end = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("Invalid HTTP headers")?;
+        cookies.clear();
+        for line in String::from_utf8_lossy(&bytes[..end]).lines() {
+            let Some((_, value)) = line
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            else {
+                continue;
+            };
+            let mut fields = value.trim().split(';');
+            let Some((key, value)) = fields.next().and_then(|s| s.split_once('=')) else {
+                continue;
+            };
+            if matches!(key, "connect.sid" | "_csrf" | "XSRF-TOKEN")
+                && !value.chars().any(char::is_control)
+                && (url.starts_with("https://") || !fields.any(|field| field.trim().eq_ignore_ascii_case("secure")))
+            {
+                cookies.push((key.into(), value.into()));
+            }
+        }
+        bytes = &bytes[end + 4..];
+    }
+    Ok((json_response(r.status, bytes)?, cookies))
+}
+
+fn json_response(status: u16, bytes: &[u8]) -> Result<serde_json::Value, String> {
+    match status {
+        401 => Err("Sign in again".into()),
+        403 => Err("Permission denied".into()),
+        200..=299 => serde_json::from_slice(bytes).map_err(|_| "Invalid server response".into()),
+        _ => Err(format!("HTTP {status}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
