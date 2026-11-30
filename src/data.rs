@@ -466,6 +466,7 @@ pub struct Prefs {
     pub pinned: Vec<String>,
     /// Keys (`jf:<id>`, `plex:<server>:<key>`) removed from the Continue watching rows, newest last.
     pub dismissed: Vec<String>,
+    pub snoozed: BTreeMap<String, u64>,
     /// The Jellyfin server signed in to last, offered again the next time.
     pub jf_server: Option<String>,
     /// The app that opens a Jellyfin item.
@@ -535,6 +536,15 @@ pub const DEBLOAT: [(&str, &str); 4] = [
 ];
 
 impl Prefs {
+    pub fn watching_hidden(&self, key: &str, now: u64) -> bool {
+        self.dismissed.iter().any(|k| k == key) || self.snoozed.get(key).is_some_and(|&until| until > now)
+    }
+
+    pub fn expire_snoozes(&mut self, now: u64) -> Option<u64> {
+        self.snoozed.retain(|_, until| *until > now);
+        self.snoozed.values().copied().min()
+    }
+
     pub fn load(root: &str) -> Prefs {
         let path = format!("{root}{DIR}/state.json");
         let v: Value = std::fs::read(&path)
@@ -553,6 +563,7 @@ impl Prefs {
             order: list("order"),
             pinned: list("pinned"),
             dismissed: list("dismissed"),
+            snoozed: serde_json::from_value(v["snoozed"].clone()).unwrap_or_default(),
             jf_server: v["jfServer"].as_str().map(String::from),
             jf_app: v["jfApp"].as_str().map(String::from),
             plex_app: v["plexApp"].as_str().map(String::from),
@@ -615,9 +626,38 @@ impl Prefs {
 
     fn write(&self) -> std::io::Result<()> {
         let body =
-            json!({ "hidden": self.hidden, "order": self.order, "pinned": self.pinned, "dismissed": self.dismissed, "jfServer": self.jf_server, "jfApp": self.jf_app, "plexApp": self.plex_app, "debloat": self.debloat, "tvFavs": self.tv_favs, "tabs": self.tabs, "tabsOff": self.tabs_off, "tabNames": self.tab_names, "rowsOff": self.rows_off, "jfPlayer": self.jf_player, "lossless": self.lossless, "direct": self.direct, "maxMbps": self.max_mbps, "audioLang": self.audio_lang, "subMode": self.sub_mode, "subLang": self.sub_lang, "libSort": self.lib_sort, "libLang": self.lib_lang, "nextEp": self.next_ep, "subSize": self.look.sub_size, "subPos": self.look.sub_pos, "subBg": self.look.sub_bg, "subColor": self.look.sub_color, "skipBy": self.look.skip })
+            json!({ "hidden": self.hidden, "order": self.order, "pinned": self.pinned, "dismissed": self.dismissed, "snoozed": self.snoozed, "jfServer": self.jf_server, "jfApp": self.jf_app, "plexApp": self.plex_app, "debloat": self.debloat, "tvFavs": self.tv_favs, "tabs": self.tabs, "tabsOff": self.tabs_off, "tabNames": self.tab_names, "rowsOff": self.rows_off, "jfPlayer": self.jf_player, "lossless": self.lossless, "direct": self.direct, "maxMbps": self.max_mbps, "audioLang": self.audio_lang, "subMode": self.sub_mode, "subLang": self.sub_lang, "libSort": self.lib_sort, "libLang": self.lib_lang, "nextEp": self.next_ep, "subSize": self.look.sub_size, "subPos": self.look.sub_pos, "subBg": self.look.sub_bg, "subColor": self.look.sub_color, "skipBy": self.look.skip })
                 .to_string();
         let tmp = format!("{}.tmp", self.path);
         std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &self.path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continue_watching_snoozes_persist_and_expire_without_undoing_removals() {
+        let dir = std::env::temp_dir().join(format!("tvlauncher-snooze-{}", std::process::id()));
+        let root = dir.to_str().unwrap();
+        std::fs::create_dir_all(format!("{root}{DIR}")).unwrap();
+        let mut prefs = Prefs::load(root);
+        prefs.dismissed.push("jf:removed".into());
+        prefs.snoozed.insert("jf:movie".into(), 20);
+        prefs.snoozed.insert("plex:server:5".into(), 30);
+        prefs.write().unwrap();
+
+        let mut prefs = Prefs::load(root);
+        assert_eq!(prefs.expire_snoozes(19), Some(20));
+        assert!(prefs.watching_hidden("jf:movie", 19));
+        assert_eq!(prefs.expire_snoozes(20), Some(30));
+        assert!(!prefs.watching_hidden("jf:movie", 20));
+        assert!(prefs.watching_hidden("plex:server:5", 20));
+        assert_eq!(prefs.expire_snoozes(30), None);
+        assert!(!prefs.watching_hidden("plex:server:5", 30));
+        assert!(prefs.watching_hidden("jf:removed", 30));
+        assert!(!Prefs::load(&crate::profiles::data_root(root, 1)).watching_hidden("jf:movie", 19));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

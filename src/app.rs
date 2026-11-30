@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How much of the background picture the rows cover: the rest shows through, as on Android TV.
 const SHELF: f32 = 0.84;
@@ -79,8 +79,11 @@ enum Opt {
     Show,
     Pin,
     Unpin,
-    /// Take the focused Continue watching card off its row.
-    Dismiss,
+    HideWatching {
+        row: usize,
+        key: String,
+        days: Option<u64>,
+    },
     /// Ask for confirmation before uninstalling the focused app.
     AskUninstall,
     Uninstall,
@@ -339,6 +342,7 @@ pub struct App {
     ok_down: Option<u32>,
     cog_f: f32,
     profile_expand: f32,
+    next_snooze: Option<u64>,
 }
 
 impl App {
@@ -362,6 +366,8 @@ impl App {
         let profile_root = profiles::data_root(&luna.root, slot);
         g.media_root.replace(profile_root.clone());
         let mut prefs = active.map_or_else(Prefs::default, |_| Prefs::load(&profile_root));
+        let now = unix_secs();
+        let next_snooze = prefs.expire_snoozes(now);
         if editing.is_none() && active.is_some_and(|i| profiles[i].role != Role::Kid) {
             let device = Prefs::load(&luna.root);
             prefs.debloat = device.debloat;
@@ -470,6 +476,7 @@ impl App {
             _prefetch_live: prefetch_live,
             cog_f: 0.0,
             profile_expand: 0.0,
+            next_snooze,
         };
         if app.active.is_none() {
             app.choose_profile(0, "");
@@ -480,7 +487,7 @@ impl App {
             let cached: Vec<Item> = jellyfin::cached(&app.profile_root)
                 .iter()
                 .map(|w| jf.cfg.item(w, &jf_app))
-                .filter(|i| !app.prefs.dismissed.contains(&i.key))
+                .filter(|i| !app.prefs.watching_hidden(&i.key, now))
                 .collect();
             if !app.row_off(WATCH) {
                 app.rows[WATCH].items = cached;
@@ -494,7 +501,7 @@ impl App {
                 app.rows[PLEX].items = plex::cached(&app.profile_root)
                     .iter()
                     .map(|t| t.item(&plex_app))
-                    .filter(|i| !app.prefs.dismissed.contains(&i.key))
+                    .filter(|i| !app.prefs.watching_hidden(&i.key, now))
                     .collect();
             }
             app.start_plex(cfg);
@@ -1764,6 +1771,14 @@ impl App {
         self.set_row(PLEX, list.iter().map(|t| t.item(&app)).collect());
     }
 
+    fn load_cached_watching(&mut self, row: usize) {
+        match row {
+            WATCH if self.jf.is_some() => self.apply_watching(jellyfin::cached(&self.profile_root)),
+            PLEX if self.px.is_some() => self.apply_plex(plex::cached(&self.profile_root)),
+            _ => {}
+        }
+    }
+
     fn apply_youtube(&mut self, list: Vec<Tile>) {
         log(&format!("youtube: {} items", list.len()));
         self.set_row(YOUTUBE, list.iter().map(Tile::item).collect());
@@ -1774,8 +1789,10 @@ impl App {
     fn set_row(&mut self, r: usize, mut items: Vec<Item>) {
         if self.row_off(r) {
             items.clear();
+        } else if matches!(r, WATCH | PLEX) {
+            let now = unix_secs();
+            items.retain(|i| !self.prefs.watching_hidden(&i.key, now));
         }
-        items.retain(|i| !self.prefs.dismissed.contains(&i.key));
         let (key, col) = (self.focused_key(), self.rows[self.cur_row].col);
         let mut old = std::mem::take(&mut self.rows[r].items);
         for it in &mut items {
@@ -1854,6 +1871,16 @@ impl App {
             return;
         }
         self.discover_poll();
+        if self.tab.is_empty()
+            && self.detail.is_none()
+            && self.ok_down.is_none()
+            && matches!(self.mode, Mode::Browse)
+            && self.next_snooze.is_some_and(|until| until <= unix_secs())
+        {
+            self.next_snooze = self.prefs.expire_snoozes(unix_secs());
+            self.load_cached_watching(WATCH);
+            self.load_cached_watching(PLEX);
+        }
         self.poll_discovery_link();
         if let Mode::Login(l) = &mut self.mode {
             if let Some(signed) = l.poll(&self.g) {
@@ -2326,9 +2353,6 @@ impl App {
         self.draw_top();
         let g = &self.g;
 
-        let held = self
-            .ok_down
-            .map(|t| (unsafe { SDL_GetTicks() }.wrapping_sub(t) as f32 / HOLD_MS as f32).min(1.0));
         let focused_app = self.manager() && focus.is_some_and(|(r, c)| self.rows[r].items[c].kind == Kind::App);
         if self.kid() && self.rows.iter().all(|r| r.items.is_empty()) {
             g.put(self.empty_profile.as_ref(), MARGIN, 220.0, TEXT, 1.0);
@@ -2397,11 +2421,6 @@ impl App {
                     if pass == own && x <= W && x + size.0 * 1.2 >= 0.0 {
                         g.card(it, size, x, ry + LABEL_H, ra, dim);
                     }
-                }
-            }
-            if let (Some(frac), true) = (held, r == self.cur_row) {
-                if let Some(q) = row.items.get(row.col).map(|i| i.rect).filter(|q| q.w > 0.0) {
-                    g.rounded(q.x + 20.0, q.y + q.h - 22.0, (q.w - 40.0) * frac, 8.0, 4.0, WHITE, 0.95);
                 }
             }
         }
@@ -2742,7 +2761,25 @@ impl App {
         let it = &self.rows[r].items[c];
         if matches!(r, WATCH | PLEX) {
             let title = it.title.clone();
-            return self.show_menu(&title, vec![(Opt::Dismiss, "Remove from Continue watching".into())], 0);
+            let opts = [
+                (Some(1), "Snooze for 1 day"),
+                (Some(7), "Snooze for 1 week"),
+                (Some(30), "Snooze for 1 month"),
+                (None, "Remove from Continue watching"),
+            ]
+            .into_iter()
+            .map(|(days, label)| {
+                (
+                    Opt::HideWatching {
+                        row: r,
+                        key: it.key.clone(),
+                        days,
+                    },
+                    label.into(),
+                )
+            })
+            .collect();
+            return self.show_menu(&title, opts, 0);
         }
         if it.kind != Kind::App {
             return;
@@ -2926,12 +2963,7 @@ impl App {
                 None => off.push(key.into()),
             }
             self.prefs.save();
-            let root = self.profile_root.clone();
-            if r == PLEX {
-                self.apply_plex(plex::cached(&root));
-            } else {
-                self.apply_watching(jellyfin::cached(&root));
-            }
+            self.load_cached_watching(r);
             if !self.rows[r].items.is_empty() && self.rows[..r].iter().all(|row| row.items.is_empty()) {
                 (self.cur_row, self.rows[r].col) = (r, 0);
             }
@@ -3092,13 +3124,23 @@ impl App {
                 self.prefs.hidden.push(key);
             }
             Opt::Show => self.prefs.hidden.retain(|k| *k != key),
-            Opt::Dismiss => {
-                self.prefs.dismissed.push(key.clone());
-                let extra = self.prefs.dismissed.len().saturating_sub(DISMISSED_MAX);
-                self.prefs.dismissed.drain(..extra);
+            Opt::HideWatching { row, key: target, days } => {
+                if !self.manager() {
+                    return;
+                }
+                if let Some(days) = days {
+                    let until = unix_secs() + days * 86_400;
+                    self.prefs.snoozed.insert(target.clone(), until);
+                    self.next_snooze = Some(self.next_snooze.map_or(until, |next| next.min(until)));
+                } else {
+                    self.prefs.dismissed.retain(|k| k != target);
+                    self.prefs.dismissed.push(target.clone());
+                    let extra = self.prefs.dismissed.len().saturating_sub(DISMISSED_MAX);
+                    self.prefs.dismissed.drain(..extra);
+                }
                 self.prefs.save();
-                self.rows[self.cur_row].items.retain(|i| i.key != key);
-                return self.refocus(None, col);
+                self.rows[*row].items.retain(|i| i.key != *target);
+                return self.refocus((key != *target).then_some(key), col);
             }
             Opt::RefreshJellyfin => return self.refresh_jellyfin(),
             Opt::SignOut => return self.sign_out(),
@@ -3881,7 +3923,14 @@ fn draw_menu(g: &Gfx, m: &Menu) {
     }
 }
 
-fn local_date(time: std::time::SystemTime) -> Option<String> {
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn local_date(time: SystemTime) -> Option<String> {
     let seconds = time
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
