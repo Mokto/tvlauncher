@@ -25,6 +25,7 @@ pub enum Act {
     JfPlayer,
     /// The language films start in, how their subtitles start, and the subtitles' language.
     AudioLang,
+    LibLang,
     SubMode,
     SubLang,
     /// How films are delivered (as they are, or by the server), and the most the server's conversion may send.

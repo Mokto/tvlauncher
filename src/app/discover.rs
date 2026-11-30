@@ -1,7 +1,7 @@
 use super::*;
 use crate::data::DIR;
-use crate::discovery::{self, Config, Details, Key, Row, Service, Status, Title, Watched};
-use std::collections::HashSet;
+use crate::discovery::{self, Config, Details, Key, Row, Service, Status, Title, Translation, Watched};
+use std::collections::{HashSet, VecDeque};
 
 const PAGE: usize = 6;
 const POSTER: (f32, f32) = (248.0, 372.0);
@@ -30,6 +30,7 @@ enum Job {
     Browse(Vec<(Key, String)>),
     Related(Key, String),
     Details(Key),
+    Translate(Key),
     Seasons(Key),
     Request(Key, Option<u64>),
     Record(Key, String, Option<u8>),
@@ -39,6 +40,7 @@ enum Reply {
     Browse(Result<Vec<Row>, String>),
     Related(Key, Result<Vec<Row>, String>),
     Details(Key, Result<Details, String>),
+    Translation(Key, Result<Translation, String>),
     Seasons(Key, Result<Vec<(u64, String)>, String>),
     Requested(Key, Option<u64>, Result<Status, String>),
     Record(Result<Watched, String>),
@@ -388,11 +390,17 @@ pub(super) struct Discovery {
     poster_replies: Receiver<PosterResult>,
     poster_urls: Vec<String>,
     poster_images: HashMap<String, Option<Surf>>,
+    translate: bool,
+    translating: bool,
+    translation_focus: Option<Key>,
+    translate_after: Option<Instant>,
+    translations: VecDeque<(Key, Translation)>,
 }
 
 impl Discovery {
-    pub(super) fn new(root: String, wake: u32, config: Config) -> Self {
+    pub(super) fn new(root: String, wake: u32, config: Config, lib_lang: String) -> Self {
         let (seerr, watcharr) = (config.seerr.is_some(), config.watcharr.is_some());
+        let translate = seerr && crate::lang::LANGS.iter().any(|l| l.1 == lib_lang);
         let (jobs, queue) = channel();
         let (send, replies) = channel();
         std::thread::spawn(move || {
@@ -442,6 +450,7 @@ impl Discovery {
                             .map(|titles| vec![Row(format!("More like {name}"), titles)]),
                     ),
                     Job::Details(key) => Reply::Details(key, seerr.unwrap().details(key)),
+                    Job::Translate(key) => Reply::Translation(key, seerr.unwrap().translation(key, &lib_lang)),
                     Job::Seasons(key) => Reply::Seasons(key, seerr.unwrap().seasons(key)),
                     Job::Request(key, season) => Reply::Requested(key, season, seerr.unwrap().request(key, season)),
                     Job::Record(key, name, rating) => {
@@ -488,7 +497,28 @@ impl Discovery {
             poster_replies,
             poster_urls: vec![],
             poster_images: HashMap::new(),
+            translate,
+            translating: false,
+            translation_focus: None,
+            translate_after: None,
+            translations: VecDeque::new(),
         }
+    }
+
+    fn translate_focus(&mut self, key: Option<Key>) {
+        if self.translating || self.translation_focus == key {
+            return;
+        }
+        self.translation_focus = key;
+        if let Some(key) = key
+            .filter(|&key| self.translation(key).is_none() && self.translate_after.is_none_or(|t| Instant::now() >= t))
+        {
+            self.translating = self.jobs.send(Job::Translate(key)).is_ok();
+        }
+    }
+
+    pub(super) fn translation(&self, key: Key) -> Option<&Translation> {
+        self.translations.iter().find(|(k, _)| *k == key).map(|(_, t)| t)
     }
 
     pub(super) fn has_seerr(&self) -> bool {
@@ -507,6 +537,7 @@ impl Discovery {
 
     pub(super) fn busy(&self) -> bool {
         self.busy
+            || self.translating
             || self.browse.loading
             || self.related.as_ref().is_some_and(|(_, deck)| deck.loading)
             || self.page.as_ref().is_some_and(|p| p.loading)
@@ -964,6 +995,23 @@ impl App {
         }
     }
 
+    pub(super) fn translate_focused_title(&mut self) {
+        let Some(d) = self.discovery.as_ref().filter(|d| d.translate) else {
+            return;
+        };
+        let key = if d.related_open() || self.top() || !matches!(self.mode, Mode::Browse) || self.search.is_some() {
+            None
+        } else if let Some(page) = &self.detail {
+            page.discover_title().map(|(key, _)| key)
+        } else {
+            self.lib_page()
+                .and_then(|page| Key::library(page.title()?.key.as_deref()?))
+        };
+        if let Some(d) = &mut self.discovery {
+            d.translate_focus(key);
+        }
+    }
+
     pub(super) fn discover_poll(&mut self) {
         let mut filter = false;
         let mut season_menu = None;
@@ -1016,6 +1064,18 @@ impl App {
                             page.details = Some(details);
                         }
                         page.text.clear();
+                    }
+                }
+                Reply::Translation(key, result) => {
+                    d.translating = false;
+                    match result {
+                        Ok(text) => {
+                            if d.translations.len() >= 128 {
+                                d.translations.pop_front();
+                            }
+                            d.translations.push_back((key, text));
+                        }
+                        Err(_) => d.translate_after = Some(Instant::now() + Duration::from_secs(30)),
                     }
                 }
                 Reply::Seasons(key, result) => {

@@ -7,6 +7,7 @@
 //! [`load`]). [`prefetch`] saves the pages and their pictures of a whole library ahead of time, right after the server
 //! answered for its list, so it never wakes a media server either.
 use crate::data::DIR;
+use crate::discovery::Translation;
 use crate::gfx::*;
 use crate::jellyfin::clip;
 use crate::library::{Source, Title};
@@ -1505,6 +1506,7 @@ pub struct Page {
     pub away: bool,
     discover: bool,
     track: bool,
+    translation: Option<Translation>,
     buttons: Vec<Btn>,
     tex: Texts,
     eps_tex: HashMap<(usize, usize), EpTex>,
@@ -1564,6 +1566,7 @@ impl Page {
             away: false,
             discover: false,
             track: false,
+            translation: None,
             buttons: vec![],
             tex: Texts::default(),
             eps_tex: HashMap::new(),
@@ -1589,6 +1592,13 @@ impl Page {
     pub fn enable_discovery(&mut self, discover: bool, track: bool) {
         self.discover = discover;
         self.track = track;
+    }
+
+    pub fn set_translation(&mut self, text: Option<&Translation>) {
+        if self.translation.as_ref() != text {
+            self.translation = text.cloned();
+            self.stale = true;
+        }
     }
 
     pub fn discover_title(&self) -> Option<(crate::discovery::Key, &str)> {
@@ -1819,13 +1829,19 @@ impl Page {
     fn make_texts(&mut self, g: &Gfx) {
         let opt = |font, s: &str, wrap| g.text(font, s, wrap).filter(|_| !s.is_empty());
         let t = &self.title;
+        let name = self
+            .translation
+            .as_ref()
+            .and_then(|t| t.name.as_deref())
+            .unwrap_or(&t.name);
+        let summary = self.translation.as_ref().and_then(|t| t.overview.as_deref());
         let mut x = Texts {
-            title: g.text(g.f_hero, &clip(&t.name, 30), 0),
+            title: g.text(g.f_hero, &clip(name, 30), 0),
             ..Texts::default()
         };
         let Some(i) = &self.info else {
             x.line = opt(g.f_sub, &t.meta, 0);
-            x.overview = opt(g.f_sub, &clip(&t.overview, 210), OVERVIEW_W);
+            x.overview = opt(g.f_sub, &clip(summary.unwrap_or(&t.overview), 210), OVERVIEW_W);
             self.tex = x;
             return;
         };
@@ -1850,11 +1866,11 @@ impl Page {
             .iter()
             .map(|(src, v)| (g.text(g.f_label, src, 0), g.text(g.f_row, v, 0)))
             .collect();
-        let overview = if i.overview.is_empty() {
+        let overview = summary.unwrap_or(if i.overview.is_empty() {
             &t.overview
         } else {
             &i.overview
-        };
+        });
         x.overview = opt(g.f_sub, &clip(overview, 210), OVERVIEW_W);
         let sound = if i.series { "" } else { i.streams.sound.as_str() };
         let meta: Vec<&str> = [i.date.as_str(), i.length.as_str(), sound]
@@ -1905,7 +1921,7 @@ impl Page {
             .iter()
             .map(|r| g.text(g.f_label, &clip(&r.name, 20), 0))
             .collect();
-        x.about_title = g.text(g.f_menu, &clip(&t.name, 40), 0);
+        x.about_title = g.text(g.f_menu, &clip(name, 40), 0);
         x.about_genres = opt(g.f_small, &i.genres.join(", "), 0);
         let limit = if self.expanded { 3000 } else { 300 };
         x.about_text = opt(g.f_sub, &clip(overview, limit), (ABOUT_W - 64.0) as u32);
@@ -2301,10 +2317,16 @@ impl Page {
 
     fn draw_hero(&mut self, g: &Gfx, dy: f32) {
         let a = 1.0;
-        let logo = self
-            .logo_path()
-            .and_then(|p| self.pic(g, &p, Shape::Fit).map(|t| (t.w as f32, t.h as f32)));
-        if let (Some((w, h)), Some(p)) = (logo, self.logo_path()) {
+        let localized_name = self.translation.as_ref().and_then(|t| t.name.as_deref());
+        let logo_path = if localized_name.is_some_and(|name| name != self.title.name) {
+            None
+        } else {
+            self.logo_path()
+        };
+        let logo = logo_path
+            .as_ref()
+            .and_then(|p| self.pic(g, p, Shape::Fit).map(|t| (t.w as f32, t.h as f32)));
+        if let (Some((w, h)), Some(p)) = (logo, logo_path) {
             let k = (LOGO.0 / w).min(LOGO.1 / h);
             let (lw, lh) = (w * k, h * k);
             if let Some(t) = self.pic(g, &p, Shape::Fit) {
