@@ -10,5 +10,6 @@ iptv.json
 profiles.json
 discovery.json
 discovery-hidden.json
+subtitle-choices.json
 profiles/
 rustc-ice-*.txt
