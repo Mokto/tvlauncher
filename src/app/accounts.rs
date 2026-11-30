@@ -263,6 +263,14 @@ impl App {
                 "Remove",
             ));
         }
+        if self.can_delete_profile(i) {
+            rows.push(row(
+                Act::DeleteProfile,
+                "Delete profile",
+                "Removes this profile’s settings, sign-ins and cache from this TV.",
+                "Delete",
+            ));
+        }
         rows
     }
 
@@ -334,6 +342,37 @@ impl App {
         false
     }
 
+    fn can_delete_profile(&self, i: usize) -> bool {
+        self.manager()
+            && self.editing == Some(i)
+            && self.active != Some(i)
+            && self.profiles.get(i).is_some_and(|p| p.slot != 0)
+    }
+
+    fn delete_profile(&mut self, i: usize) {
+        let Some(active) = self.active.filter(|_| self.can_delete_profile(i)) else {
+            return;
+        };
+        let mut list = self.profiles.clone();
+        let slot = list.remove(i).slot;
+        if let Err(e) = profiles::save(&self.luna.root, &list) {
+            self.profile_save_error(e);
+            return;
+        }
+        self.profiles = list;
+        self.reload_profile(Some(active - usize::from(active > i)), None);
+        self.last_settings = (0, i.min(self.profiles.len() - 1), true);
+        self.show_settings();
+        if let Err(e) = profiles::clear_data(&self.luna.root, slot) {
+            log(&format!("profiles: could not clear deleted profile data: {e}"));
+            self.show_menu(
+                "Profile deleted, but local data could not be cleared",
+                vec![(Opt::Close, "OK".into())],
+                0,
+            );
+        }
+    }
+
     pub(super) fn account_option(&mut self, opt: &Opt) {
         if !self.manager() {
             return;
@@ -369,6 +408,15 @@ impl App {
                 }
             }
             Opt::ProfilePicture(i) => self.choose_picture(i),
+            Opt::ConfirmDeleteProfile(i) if self.can_delete_profile(i) => self.show_menu(
+                &format!("Delete “{}” and its data from this TV?", self.profiles[i].name),
+                vec![
+                    (Opt::Close, "Cancel".into()),
+                    (Opt::DeleteProfile(i), "Delete profile".into()),
+                ],
+                0,
+            ),
+            Opt::DeleteProfile(i) => self.delete_profile(i),
             _ => {}
         }
     }
@@ -394,12 +442,19 @@ impl App {
         let i = match ask {
             Ask::NewProfile(role) if profiles::valid_name(&value) => {
                 let i = list.len();
-                let root = profiles::data_root(&self.luna.root, i);
+                let slot = match profiles::reserve_slot(&self.luna.root, &list) {
+                    Ok(slot) => slot,
+                    Err(e) => {
+                        self.profile_save_error(e);
+                        return;
+                    }
+                };
+                let root = profiles::data_root(&self.luna.root, slot);
                 if let Err(e) = Prefs::init_profile(&self.luna.root, &root) {
                     self.profile_save_error(e);
                     return;
                 }
-                let mut profile = Profile::new(value, role);
+                let mut profile = Profile::new(slot, value, role);
                 profile.avatar = i % profiles::AVATAR_COUNT;
                 list.push(profile);
                 i

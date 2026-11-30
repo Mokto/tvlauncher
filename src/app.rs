@@ -124,6 +124,8 @@ enum Opt {
     ProfilePin(usize),
     RemovePin(usize),
     ClearPin(usize),
+    ConfirmDeleteProfile(usize),
+    DeleteProfile(usize),
     Close,
 }
 
@@ -341,8 +343,8 @@ pub struct App {
 
 impl App {
     pub fn new(g: Rc<Gfx>, luna: Luna, win: *mut Opaque, wake: u32, profiles: Vec<Profile>) -> App {
-        for i in 0..profiles.len() {
-            crate::discovery::clear_legacy_cache(&profiles::data_root(&luna.root, i));
+        for profile in &profiles {
+            crate::discovery::clear_legacy_cache(&profiles::data_root(&luna.root, profile.slot));
         }
         let active = (profiles.len() == 1 && profiles[0].pin.is_empty()).then_some(0);
         Self::session(g, luna, win, wake, profiles, (active, None))
@@ -356,7 +358,8 @@ impl App {
         profiles: Vec<Profile>,
         (active, editing): (Option<usize>, Option<usize>),
     ) -> App {
-        let profile_root = profiles::data_root(&luna.root, editing.or(active).unwrap_or(0));
+        let slot = editing.or(active).map_or(0, |i| profiles[i].slot);
+        let profile_root = profiles::data_root(&luna.root, slot);
         g.media_root.replace(profile_root.clone());
         let mut prefs = active.map_or_else(Prefs::default, |_| Prefs::load(&profile_root));
         if editing.is_none() && active.is_some_and(|i| profiles[i].role != Role::Kid) {
@@ -2796,6 +2799,7 @@ impl App {
                 Act::ProfilePicture => Some(Opt::ProfilePicture(i)),
                 Act::ProfilePin => Some(Opt::ProfilePin(i)),
                 Act::RemovePin => Some(Opt::RemovePin(i)),
+                Act::DeleteProfile => Some(Opt::ConfirmDeleteProfile(i)),
                 Act::AllowedApp(n) => return self.toggle_allowed_app(i, n),
                 _ => None,
             };
@@ -3838,8 +3842,11 @@ fn menu_panel(m: &Menu) -> (f32, f32, f32, f32) {
         .iter()
         .filter_map(|(_, t)| t.as_ref())
         .map(|t| t.w as f32)
-        .fold(0.0, f32::max);
-    let (pw, ph) = ((wide + 112.0).max(640.0), 124.0 + menu_rows(m).len() as f32 * 84.0);
+        .fold(m.title.as_ref().map_or(0.0, |t| t.w as f32), f32::max);
+    let (pw, ph) = (
+        (wide + 112.0).clamp(640.0, W - 2.0 * MARGIN),
+        124.0 + menu_rows(m).len() as f32 * 84.0,
+    );
     ((W - pw) / 2.0, (H - ph) / 2.0, pw, ph)
 }
 
