@@ -13,6 +13,7 @@ pub enum Act {
     ProfilePicture,
     ProfilePin,
     RemovePin,
+    DeleteProfile,
     AllowedApp(usize),
     None,
     Jellyfin,

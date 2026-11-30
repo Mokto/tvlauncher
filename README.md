@@ -56,7 +56,7 @@ Choose who’s watching to load their media accounts, tabs and playback preferen
 
 ### Settings
 
-Edit profiles without switching viewers, or open **This TV** for settings shared by everyone.
+Managers can edit or delete other profiles without switching viewers. Open **This TV** for settings shared by everyone.
 
 ![Settings with separate Profiles and This TV sections, showing the shared device settings](docs/settings.png)
 
