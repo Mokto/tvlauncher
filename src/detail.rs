@@ -1,4 +1,4 @@
-//! A title's page, opened by OK in a library tab when films play in the launcher: its logo and details, Play or
+//! A title's page, opened by OK in a library tab or Continue watching when films play in the launcher: its details, Play or
 //! Resume, From the start and Mark as watched; for a series its seasons and episodes; then the cast and crew, related
 //! titles, and About with Information, Languages and Accessibility.
 //!
@@ -22,6 +22,7 @@ pub enum Backend {
     Jellyfin(crate::jellyfin::Config),
     /// The server's `machineIdentifier`, and the address and token its library tab reached it at.
     Plex(crate::plex::Conn, String),
+    PlexAccount(crate::plex::Config, String),
 }
 
 impl Backend {
@@ -32,7 +33,17 @@ impl Backend {
     fn cache_id<'a>(&self, id: &'a str) -> std::borrow::Cow<'a, str> {
         match self {
             Backend::Jellyfin(_) => id.into(),
-            Backend::Plex(_, server) => crate::library::plex_cache_id(server, id).into(),
+            Backend::Plex(_, server) | Backend::PlexAccount(_, server) => {
+                crate::library::plex_cache_id(server, id).into()
+            }
+        }
+    }
+
+    fn plex_conn(&self) -> Result<crate::plex::Conn, String> {
+        match self {
+            Backend::Plex(conn, _) => Ok(conn.clone()),
+            Backend::PlexAccount(cfg, server) => crate::plex::connect(cfg, server),
+            Backend::Jellyfin(_) => unreachable!(),
         }
     }
 
@@ -42,7 +53,7 @@ impl Backend {
         let at = if from_start { "@0" } else { "" };
         match self {
             Backend::Jellyfin(_) => format!("{id}{at}"),
-            Backend::Plex(_, server) => format!("plex:{server}:{id}{at}"),
+            Backend::Plex(_, server) | Backend::PlexAccount(_, server) => format!("plex:{server}:{id}{at}"),
         }
     }
 }
@@ -70,6 +81,7 @@ pub struct Related {
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Info {
     pub series: bool,
+    pub episode: bool,
     pub genres: Vec<String>,
     /// The age rating ("PG-13", "DK-11").
     pub age: String,
@@ -759,14 +771,14 @@ pub fn mark(b: Backend, id: String, played: bool) {
                     c.delete(&path)
                 }
             }
-            Backend::Plex(conn, _) => {
+            _ => b.plex_conn().and_then(|conn| {
                 let what = if played { "scrobble" } else { "unscrobble" };
                 conn.get_bytes(
                     &format!("/:/{what}?key={id}&identifier=com.plexapp.plugins.library"),
                     10,
                 )
                 .map(drop)
-            }
+            }),
         };
         if let Err(e) = r {
             log(&format!("detail: marking {id}: {e}"));
@@ -782,13 +794,15 @@ fn fetch(b: &Backend, id: &str) -> Result<Value, String> {
         Backend::Jellyfin(c) => {
             let user = &c.user_id;
             v["item"] = json(c.get_within(&format!("/Users/{user}/Items/{id}"), 15)?)?;
-            v["similar"] = c
-                .get_within(
-                    &format!("/Items/{id}/Similar?userId={user}&limit=16&Fields=ProviderIds"),
-                    10,
-                )
-                .and_then(json)
-                .unwrap_or_default();
+            if v["item"]["Type"] != "Episode" {
+                v["similar"] = c
+                    .get_within(
+                        &format!("/Items/{id}/Similar?userId={user}&limit=16&Fields=ProviderIds"),
+                        10,
+                    )
+                    .and_then(json)
+                    .unwrap_or_default();
+            }
             if v["item"]["Type"] == "Series" {
                 v["episodes"] = json(c.get_within(
                     &format!(
@@ -804,12 +818,17 @@ fn fetch(b: &Backend, id: &str) -> Result<Value, String> {
                 }
             }
         }
-        Backend::Plex(conn, _) => {
+        _ => {
+            let conn = b.plex_conn()?;
             v["item"] = conn.get_json(&format!("/library/metadata/{id}"), 15)?;
-            v["similar"] = conn
-                .get_json(&format!("/library/metadata/{id}/similar?count=16&includeGuids=1"), 10)
-                .unwrap_or_default();
-            if v["item"]["MediaContainer"]["Metadata"][0]["type"] == "show" {
+            let kind = &v["item"]["MediaContainer"]["Metadata"][0]["type"];
+            let show = kind == "show";
+            if kind != "episode" {
+                v["similar"] = conn
+                    .get_json(&format!("/library/metadata/{id}/similar?count=16&includeGuids=1"), 10)
+                    .unwrap_or_default();
+            }
+            if show {
                 v["episodes"] = conn.get_json(
                     &format!("/library/metadata/{id}/allLeaves?X-Plex-Container-Start=0&X-Plex-Container-Size=2000"),
                     20,
@@ -1136,6 +1155,7 @@ fn jf_info(o: &Value) -> Info {
     Info {
         key: None,
         series,
+        episode: o["Type"] == "Episode",
         genres: o["Genres"]
             .as_array()
             .into_iter()
@@ -1153,7 +1173,10 @@ fn jf_info(o: &Value) -> Info {
         logo: o["ImageTags"]["Logo"].as_str().map(String::from),
         related: vec![],
         streams: jf_streams(o),
-        resume_s: ud["PlaybackPositionTicks"].as_i64().unwrap_or(0) / 10_000_000,
+        resume_s: crate::film::resume_point(
+            ud["PlaybackPositionTicks"].as_i64().unwrap_or(0),
+            o["RunTimeTicks"].as_i64().unwrap_or(0),
+        ) / crate::film::TICKS,
         played: ud["Played"] == true,
     }
 }
@@ -1219,6 +1242,7 @@ fn plex_info(o: &Value) -> Info {
     Info {
         key: None,
         series: o["type"] == "show",
+        episode: o["type"] == "episode",
         genres: tags("Genre"),
         age: s("contentRating"),
         scores,
@@ -1231,7 +1255,10 @@ fn plex_info(o: &Value) -> Info {
         logo,
         related: vec![],
         streams: plex_streams(o),
-        resume_s: o["viewOffset"].as_i64().unwrap_or(0) / 1000,
+        resume_s: crate::film::resume_point(
+            o["viewOffset"].as_i64().unwrap_or(0).saturating_mul(10_000),
+            o["duration"].as_i64().unwrap_or(0).saturating_mul(10_000),
+        ) / crate::film::TICKS,
         played: o["viewCount"].as_i64().unwrap_or(0) > 0,
     }
 }
@@ -1550,6 +1577,15 @@ impl Page {
         &self.id
     }
 
+    pub fn watch_key(&self) -> String {
+        let spec = self.backend.spec(&self.id, false);
+        if self.backend.jf() {
+            format!("jf:{spec}")
+        } else {
+            spec
+        }
+    }
+
     pub fn enable_discovery(&mut self, discover: bool, track: bool) {
         self.discover = discover;
         self.track = track;
@@ -1568,6 +1604,10 @@ impl Page {
     pub fn reload(&mut self) {
         let b = self.backend.clone();
         self.rx = Some(load(b, self.root.clone(), self.pre, self.id.clone(), self.wake, false));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
     }
 
     /// What the server sent: `Some(true)` when the title is not one this page shows (the media app should),
@@ -1708,11 +1748,7 @@ impl Page {
                 None => (String::new(), 0, String::new()),
             }
         } else {
-            (
-                self.id.clone(),
-                if info.played { 0 } else { info.resume_s },
-                String::new(),
-            )
+            (self.id.clone(), info.resume_s, String::new())
         };
         let played = if info.series {
             self.seasons.iter().flat_map(|s| &s.eps).all(|e| e.played)
@@ -1738,8 +1774,8 @@ impl Page {
             if resume > 0 {
                 b.push(Btn {
                     icon: Icon::Restart,
-                    label: None,
-                    caption: g.text(g.f_label, "From the start", 0),
+                    label: g.text(g.f_menu, "From the start", 0),
+                    caption: None,
                     act: Act::Play(self.backend.spec(&target, true)),
                 });
             }
@@ -1793,7 +1829,12 @@ impl Page {
             self.tex = x;
             return;
         };
-        let kind = if i.series { "TV Show" } else { "Movie" };
+        let kind = match (i.series, i.episode, t.meta.is_empty()) {
+            (true, _, _) => "TV Show",
+            (_, true, true) => "Episode",
+            (_, true, false) => &t.meta,
+            _ => "Movie",
+        };
         let line: Vec<&str> = std::iter::once(kind)
             .chain(i.genres.iter().take(2).map(String::as_str))
             .chain((!i.age.is_empty()).then_some(i.age.as_str()))
@@ -2734,6 +2775,22 @@ mod tests {
         .unwrap();
         assert_eq!((e.season, e.no, e.minutes, e.date.as_str()), (2, 1, 49, "01/03/2024"));
         assert_eq!((e.resume_s, e.progress, e.still.as_deref()), (735, 0.25, Some("abc")));
+    }
+
+    #[test]
+    fn continue_watching_opens_the_episode_with_its_resume_point() {
+        let jf = json!({"item": {"Type": "Episode", "RunTimeTicks": 1_200_000_000i64,
+                                 "UserData": {"PlaybackPositionTicks": 950_000_000}}});
+        let plex = json!({"item": {"MediaContainer": {"Metadata": [
+            {"type": "episode", "duration": 120_000, "viewOffset": 95_000}
+        ]}}});
+        for (is_jf, data) in [(true, jf), (false, plex)] {
+            let Got::Loaded(info, seasons, _) = parse(is_jf, &trim(&data)) else {
+                panic!("expected an episode page");
+            };
+            assert!(info.episode && !info.series && seasons.is_empty());
+            assert_eq!(info.resume_s, 95);
+        }
     }
 
     #[test]

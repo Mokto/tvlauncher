@@ -112,7 +112,7 @@ impl Source {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Title {
     pub id: String,
     pub name: String,
@@ -132,6 +132,18 @@ pub struct Title {
 }
 
 impl Title {
+    pub fn from_watch(id: &str, item: &Item) -> Self {
+        let sub = item.sub.as_deref().unwrap_or_default();
+        let (meta, overview) = sub.split_once('\n').unwrap_or((sub, ""));
+        Self {
+            id: id.into(),
+            name: item.title.clone(),
+            meta: meta.into(),
+            overview: overview.into(),
+            ..Self::default()
+        }
+    }
+
     pub fn played(&self) -> bool {
         self.played
     }

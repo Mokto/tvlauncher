@@ -74,6 +74,20 @@ struct Start<'a> {
 /// How long the card counts down before the next episode starts.
 const UP_SECS: i64 = 10;
 
+fn preroll_ready([audio, video]: [i64; 2], has_audio: bool, fed_video: bool, at_limit: bool) -> bool {
+    (video >= 700_000_000 && (!has_audio || audio >= 300_000_000)) || (fed_video && at_limit)
+}
+
+#[cfg(test)]
+#[test]
+fn preroll_can_start_when_audio_blocks_the_next_picture() {
+    let fed = [1_597_000_000, 666_000_000];
+    assert!(!preroll_ready(fed, true, true, false));
+    assert!(preroll_ready(fed, true, true, true));
+    assert!(!preroll_ready([fed[0], 0], true, false, true));
+    assert!(preroll_ready([300_000_000, 700_000_000], true, true, false));
+}
+
 /// How the film comes to the TV.
 enum Source {
     /// The file, read in place; `audio` is the stream the player starts with.
@@ -584,7 +598,7 @@ impl Player {
         let (mut pending, mut refused) = (None::<crate::ts::Au>, 0);
         let (mut last, mut tick) = ([0i64; 2], Instant::now());
         // The pipeline's own buffer filled with pictures: a very high bit rate reaches that before 0.7 s of them.
-        let mut video_full = false;
+        let (mut video_full, mut fed_video) = (false, false);
         let (mut paused, mut eof) = (false, false);
         let mut seek: Option<(i64, Instant)> = None;
         let mut menu: Option<Menu> = None;
@@ -1071,7 +1085,10 @@ impl Player {
                     break;
                 }
                 match smp.feed(&au) {
-                    Fed::Ok => last[au.video as usize] = au.pts_ns,
+                    Fed::Ok => {
+                        last[au.video as usize] = au.pts_ns;
+                        fed_video |= au.video;
+                    }
                     Fed::Full => {
                         video_full |= au.video;
                         pending = Some(au);
@@ -1085,7 +1102,9 @@ impl Player {
                     }
                 }
             }
-            let enough = last[1] >= 700_000_000 && (audio.is_none() || last[0] >= 300_000_000);
+            // A packet past the read-ahead cap can sit in front of the video needed for preroll.
+            let at_limit = eof || pending.as_ref().is_some_and(|au| au.pts_ns > AHEAD_NS);
+            let enough = preroll_ready(last, audio.is_some(), fed_video, at_limit);
             if !clock.running() && !paused && (enough || video_full) {
                 clock.run();
                 let ok = unsafe { (smp.play)(smp.obj) } & 0xff;

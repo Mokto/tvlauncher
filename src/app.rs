@@ -682,6 +682,7 @@ impl App {
             || self.tv_pending
             || self.rm_rx.is_some()
             || self.tv_info_rx.is_some()
+            || self.detail.as_ref().is_some_and(|d| d.busy())
             || self.discovery.as_ref().is_some_and(discover::Discovery::busy)
             || self.discovery_link.is_some()
             || matches!(&self.mode, Mode::Login(l) if l.busy())
@@ -1291,8 +1292,45 @@ impl App {
             return self.open_in_app();
         };
         let pre = if lib.plex { library::PLEX } else { library::JELLYFIN };
-        let root = self.profile_root.clone();
-        let mut page = detail::Page::new(backend, t, pre, src, self.wake, root);
+        self.show_detail_page(backend, t, pre, src);
+    }
+
+    fn open_watch(&mut self, key: &str) -> bool {
+        let Some(item) = self.rows.iter().flat_map(|r| &r.items).find(|it| it.key == key) else {
+            return false;
+        };
+        let (id, backend, pre, src) = if let (Some(id), Some(jf)) = (key.strip_prefix("jf:"), &self.jf) {
+            (
+                id,
+                detail::Backend::Jellyfin(jf.cfg.clone()),
+                library::JELLYFIN,
+                library::Source::Jellyfin(jf.cfg.server.clone()),
+            )
+        } else if let (Some((server, id)), Some(px)) =
+            (key.strip_prefix("plex:").and_then(|k| k.split_once(':')), &self.px)
+        {
+            (
+                id,
+                detail::Backend::PlexAccount(px.cfg.clone(), server.into()),
+                library::PLEX,
+                library::Source::None,
+            )
+        } else {
+            return false;
+        };
+        let title = library::Title::from_watch(id, item);
+        self.show_detail_page(backend, title, pre, src);
+        true
+    }
+
+    fn show_detail_page(
+        &mut self,
+        backend: detail::Backend,
+        title: library::Title,
+        pre: &'static str,
+        src: library::Source,
+    ) {
+        let mut page = detail::Page::new(backend, title, pre, src, self.wake, self.profile_root.clone());
         if let Some(d) = &mut self.discovery {
             d.clear_note();
             page.enable_discovery(d.has_seerr(), d.has_watcharr());
@@ -1343,15 +1381,22 @@ impl App {
             detail::Act::Discover => self.more_like(),
             detail::Act::Track => self.discover_track(),
             detail::Act::Play(spec) => {
+                let watch = self.detail_watch_key();
                 if self.film(&spec) {
-                    self.open_in_app();
+                    if let Some(key) = watch {
+                        self.launch_watch(&key);
+                    } else {
+                        self.open_in_app();
+                    }
                 }
                 if let Some(d) = &mut self.detail {
                     d.reload();
                 }
             }
             detail::Act::Open(id) => {
-                let from = self.detail.as_ref().map(|d| d.id().to_string());
+                let from = self
+                    .detail_watch_key()
+                    .or_else(|| self.detail.as_ref().map(|d| d.id().to_string()));
                 self.go_to_page(&id);
                 if self.detail.as_ref().is_some_and(|d| d.id() == id) {
                     self.detail_back.extend(from);
@@ -1365,6 +1410,24 @@ impl App {
             }
         }
         self.animating = true;
+    }
+
+    fn detail_watch_key(&self) -> Option<String> {
+        self.detail
+            .as_ref()
+            .filter(|_| self.tab.is_empty())
+            .map(|d| d.watch_key())
+    }
+
+    fn launch_watch(&self, key: &str) {
+        if let Some(item) = self
+            .rows
+            .iter()
+            .flat_map(|r| &r.items)
+            .find(|it| it.key == key && self.can_launch(it))
+        {
+            self.luna.launch(item);
+        }
     }
 
     /// Opens the focused title in the Jellyfin or Plex app (Native Jelly and PlxNative show its page).
@@ -1908,9 +1971,14 @@ impl App {
         }
         match self.detail.as_mut().and_then(|d| d.poll(&self.g)) {
             Some(true) => {
+                let watch = self.detail_watch_key();
                 self.detail = None;
                 self.detail_back.clear();
-                self.open_in_app();
+                if let Some(key) = watch {
+                    self.launch_watch(&key);
+                } else {
+                    self.open_in_app();
+                }
                 if self.detail.is_none() {
                     self.return_to_search();
                 }
@@ -2190,16 +2258,16 @@ impl App {
             )
         };
 
-        if let Some(p) = self.libs.iter_mut().find_map(|l| l.pages.get_mut(&self.tab)) {
-            match &mut self.detail {
-                Some(d) => {
-                    d.draw(g);
-                    if let Some(discovery) = &self.discovery {
-                        discovery.draw_note(g);
-                    }
-                }
-                None => p.draw(g),
+        if let Some(d) = &mut self.detail {
+            d.draw(g);
+            if let Some(discovery) = &self.discovery {
+                discovery.draw_note(g);
             }
+            self.draw_top();
+            return self.draw_dialog();
+        }
+        if let Some(p) = self.libs.iter_mut().find_map(|l| l.pages.get_mut(&self.tab)) {
+            p.draw(g);
             self.draw_top();
             return self.draw_dialog();
         }
@@ -2598,10 +2666,9 @@ impl App {
                     && (self.rows[r].items[c].key.starts_with("jf:")
                         || self.rows[r].items[c].key.starts_with("plex:")) =>
             {
-                let key = &self.rows[r].items[c].key;
-                let spec = key.strip_prefix("jf:").unwrap_or(key).to_string();
-                if self.film(&spec) && self.can_launch(&self.rows[r].items[c]) {
-                    self.luna.launch(&self.rows[r].items[c]);
+                let key = self.rows[r].items[c].key.clone();
+                if !self.open_watch(&key) {
+                    self.launch_watch(&key);
                 }
             }
             _ if self.can_launch(&self.rows[r].items[c]) => self.luna.launch(&self.rows[r].items[c]),
@@ -3376,6 +3443,12 @@ impl App {
                     }
                 } else if back {
                     match self.detail_back.pop() {
+                        Some(prev) if prev.starts_with("jf:") || prev.starts_with("plex:") => {
+                            self.tab.clear();
+                            self.detail = None;
+                            self.refocus(Some(prev.clone()), 0);
+                            self.open_watch(&prev);
+                        }
                         Some(prev) => self.go_to_page(&prev),
                         None => {
                             self.detail = None;
