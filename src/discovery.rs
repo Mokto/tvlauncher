@@ -127,6 +127,12 @@ impl Title {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct Translation {
+    pub name: Option<String>,
+    pub overview: Option<String>,
+}
+
 pub struct Details {
     pub overview: String,
     pub facts: String,
@@ -385,11 +391,32 @@ impl Server {
         Ok(rows)
     }
 
-    pub fn details(&self, key: Key) -> Result<Details, String> {
-        let v = self.api(Get, &format!("/api/v1/{}/{}", key.kind(), key.1), None)?;
+    fn title_details(&self, key: Key, query: &str) -> Result<Value, String> {
+        let v = self.api(Get, &format!("/api/v1/{}/{}{query}", key.kind(), key.1), None)?;
         if v["id"].as_u64() != Some(key.1) {
             return Err("Invalid title details".into());
         }
+        Ok(v)
+    }
+
+    pub fn translation(&self, key: Key, lang: &str) -> Result<Translation, String> {
+        let l = crate::lang::LANGS
+            .iter()
+            .find(|l| l.1 == lang)
+            .ok_or("Unknown library language")?;
+        let v = self.title_details(key, &format!("?language={}", l.3))?;
+        let text = |field: &str, max| {
+            let s = v[field].as_str()?.trim();
+            (!s.is_empty()).then(|| s.chars().take(max).collect())
+        };
+        Ok(Translation {
+            name: text(if key.0 { "name" } else { "title" }, 180),
+            overview: text("overview", 3000),
+        })
+    }
+
+    pub fn details(&self, key: Key) -> Result<Details, String> {
+        let v = self.title_details(key, "")?;
         let names = |field: &Value, limit| {
             field
                 .as_array()

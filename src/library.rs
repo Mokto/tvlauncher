@@ -7,6 +7,7 @@
 //! are older than `MAX_AGE`, with the same short timeout as Continue watching, so a sleeping server is never
 //! waited for. Pictures are fetched only for the posters on screen and the focused backdrop.
 use crate::data::{Item, Kind, DIR};
+use crate::discovery::Translation;
 use crate::gfx::*;
 use crate::jellyfin::{clip, Config};
 use crate::plex::encode;
@@ -648,6 +649,7 @@ fn lines(titles: &[Title], by_name: bool) -> Vec<Line> {
 /// The texts above the rows, for the focused title.
 struct Hero {
     id: String,
+    translation: Option<Translation>,
     title: Option<Tex>,
     meta: Option<Tex>,
     overview: Option<Tex>,
@@ -870,21 +872,33 @@ impl Page {
         anim
     }
 
-    pub fn draw(&mut self, g: &Gfx) {
+    pub fn draw<'a>(&mut self, g: &Gfx, translation: impl Fn(&Title) -> Option<&'a Translation>) {
         let Some(t) = self.title() else {
             g.put(self.empty.as_ref(), MARGIN, ROW_Y, DIM, 1.0);
             return;
         };
-        if self.hero.as_ref().is_none_or(|h| h.id != t.id) {
+        let text = translation(t);
+        if self
+            .hero
+            .as_ref()
+            .is_none_or(|h| h.id != t.id || h.translation.as_ref() != text)
+        {
+            let name = text.and_then(|text| text.name.as_deref()).unwrap_or(&t.name);
+            let overview = text.and_then(|text| text.overview.as_deref()).unwrap_or(&t.overview);
             let hero = Hero {
                 id: t.id.clone(),
-                title: g.text(g.f_hero, &clip(&t.name, 36), 0),
+                translation: text.cloned(),
+                title: g.text(g.f_hero, &clip(name, 36), 0),
                 meta: g.text(g.f_sub, &t.meta, 0).filter(|_| !t.meta.is_empty()),
                 overview: g
-                    .text(g.f_sub, &clip(&t.overview, 260), 1000)
-                    .filter(|_| !t.overview.is_empty()),
+                    .text(g.f_sub, &clip(overview, 260), 1000)
+                    .filter(|_| !overview.is_empty()),
             };
-            self.hero_a = if self.hero.is_some() { 0.0 } else { 1.0 };
+            self.hero_a = if self.hero.as_ref().is_some_and(|h| h.id != hero.id) {
+                0.0
+            } else {
+                1.0
+            };
             self.hero = Some(hero);
         }
         if let Some(h) = &self.hero {
@@ -926,15 +940,21 @@ impl Page {
                     continue;
                 }
                 let t = &self.titles[i];
+                let name = translation(t).and_then(|text| text.name.as_deref()).unwrap_or(&t.name);
+                let label = || g.text(g.f_label, &clip(name, 40), CARD.0 as u32 - 24);
                 let it = self.cards.entry((r, c)).or_insert_with(|| {
-                    let mut it = Item::new(format!("jf:{}", t.id), String::new(), Kind::Watch, Some(t.name.clone()));
+                    let mut it = Item::new(format!("jf:{}", t.id), String::new(), Kind::Watch, Some(name.into()));
                     it.icons.extend(Self::path(self.pre, t, false));
                     it.cover = true;
                     it.progress = t.progress;
                     it.color = rgb(40, 46, 58);
-                    it.label = g.text(g.f_label, &clip(&t.name, 40), CARD.0 as u32 - 24);
+                    it.label = label();
                     it
                 });
+                if it.title != name {
+                    it.title = name.into();
+                    it.label = label();
+                }
                 if it.focus > 0.01 {
                     focused.push(((r, c), x, cy, a));
                 } else {

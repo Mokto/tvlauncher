@@ -4,13 +4,14 @@ import io
 import json
 import os
 import runpy
+import shutil
 import ssl
 import subprocess
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -26,6 +27,7 @@ OWNED = dict(MOVIE, id=101, title='A film already owned')
 class Handler(BaseHTTPRequestHandler):
     writes = []
     gets = []
+    translations = []
     offline = False
     posters = {}
     signins = []
@@ -47,15 +49,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         self.gets.append(path)
+        language = parse_qs(url.query).get('language', [''])[0]
+        cookie = self.headers.get('Cookie', '')
+        if language:
+            self.translations.append((path, language, cookie.split(';')[0]))
         if self.offline:
             return self.reply({}, 503)
         if path in self.posters:
             return self.reply(self.posters[path], headers=(('Content-Type', 'image/jpeg'),))
         if path == '/api/v1/status':
             return self.reply({}, headers=(('Set-Cookie', '_csrf=secret; Path=/'), ('Set-Cookie', 'XSRF-TOKEN=fake-xsrf; Path=/')))
-        if path.startswith('/api/v1/') and 'connect.sid=fake-seerr' in self.headers.get('Cookie', ''):
+        if language:
+            if language == 'da' and 'connect.sid=fake-seerr' in cookie:
+                if path == '/api/v1/movie/101':
+                    return self.reply(dict(id=101, title='Marsboeren', overview='En astronaut strandet på Mars.'))
+                if path == '/api/v1/tv/102':
+                    return self.reply(dict(id=102, name='Signalet', overview='En historie fra Mars.'))
+            if path == '/api/v1/movie/101' and language == 'fr' and cookie == 'connect.sid=fake-adult':
+                return self.reply(dict(id=101, title='Seul sur Mars', overview='  '))
+            return self.reply({}, 401)
+        if path.startswith('/api/v1/') and 'connect.sid=fake-seerr' in cookie:
             if path == '/api/v1/auth/me':
                 return self.reply({'id': 5})
             if path == '/api/v1/discover/trending':
@@ -115,6 +131,7 @@ def main():
     parser.add_argument('--shot', type=Path, help='save the starter screenshot as a BMP')
     parser.add_argument('--detail-shot', type=Path, help='save a Discover title page as a BMP')
     parser.add_argument('--library-shot', type=Path, help='save a library title page as a BMP')
+    parser.add_argument('--language-shot', type=Path, help='save the localized library title page as a BMP')
     parser.add_argument('--accounts-shot', type=Path, help='save the Media accounts screenshot as a BMP')
     args = parser.parse_args()
     fixture = runpy.run_path(str(HERE / 'demo-fixtures.py'))
@@ -240,6 +257,63 @@ def main():
             assert '/api/v1/discover/trending' in Handler.gets and '/api/v1/tv/202' not in Handler.gets, 'a stale title survived restart'
             assert not list(cache.glob('discover*')), 'Discover created a disk cache'
             Handler.offline = False
+
+            def area(shot, box):
+                with Image.open(shot) as img:
+                    return img.convert('RGB').crop(box).tobytes()
+
+            movie = 'URDRRRRR'
+            original_hero, localized_hero = root / 'server-text.bmp', root / 'danish.bmp'
+            original_detail = root / 'server-title-page.bmp'
+            localized_detail = args.language_shot or (root / 'translated-title-page.bmp')
+            title_box, summary_box = (112, 170, 1100, 270), (112, 315, 1100, 390)
+            run(movie, original_hero)
+            run(movie + 'O', original_detail)
+            assert not Handler.translations, "Server's choice queried Seerr for translations"
+            prefs = data / 'state.json'
+            run('URRRROOODDRDDDDDDO' + 'D' * 15 + 'O')
+            assert json.loads(prefs.read_text())['libLang'] == 'dan', 'Library language setting did not save Danish'
+            films = movies.read_bytes()
+            writes = Handler.writes.copy()
+            run(movie, localized_hero)
+            run(movie + 'O', localized_detail)
+            lookup = ('/api/v1/movie/101', 'da', 'connect.sid=fake-seerr')
+            assert Handler.translations == [lookup, lookup], 'wrong language or duplicate lookup on opening the title page'
+            for box in [title_box, summary_box]:
+                assert area(original_hero, box) != area(localized_hero, box), 'translated library text was not drawn'
+            for box in [(112, 424, 1100, 560), (112, 642, 1100, 808)]:
+                assert area(original_detail, box) != area(localized_detail, box), 'translated title-page text was not drawn'
+
+            shows = cache / 'lib-shows.json'
+            shows_data = json.loads(shows.read_text())
+            shows_data[0]['key'] = 'tmdbtv102'
+            shows.write_text(json.dumps(shows_data))
+            run('URRD')
+            assert Handler.translations[-1] == ('/api/v1/tv/102', 'da', 'connect.sid=fake-seerr'), 'series used the wrong endpoint'
+            Handler.offline = True
+            run(movie)
+            for box in [title_box, summary_box]:
+                assert area(original_hero, box) == area(root / 'shot.bmp', box), 'offline translation lost the server text'
+            Handler.offline = False
+            assert movies.read_bytes() == films and Handler.writes == writes, 'translation modified library metadata'
+
+            profiles = data / 'profiles.json'
+            profiles.write_text(json.dumps([
+                dict(name='Owner', role='Manager', pin='', apps=[]),
+                dict(name='Guest', role='Adult', pin='', apps=[]),
+            ]))
+            guest = data / 'profiles/1/media/developer/tvlauncher'
+            shutil.copytree(cache, guest / 'cache')
+            shutil.copyfile(data / 'jellyfin.json', guest / 'jellyfin.json')
+            (guest / 'state.json').write_text(json.dumps({'libLang': 'fre'}))
+            (guest / 'discovery.json').write_text(json.dumps({'seerr': {'url': url, 'cookie': 'connect.sid=fake-adult'}}))
+            Handler.translations.clear()
+            run('O' + movie + 'ULLLORO' + movie)
+            assert Handler.translations == [lookup, ('/api/v1/movie/101', 'fr', 'connect.sid=fake-adult')], 'profile switch mixed languages or sessions'
+            assert area(root / 'shot.bmp', title_box) not in [area(original_hero, title_box), area(localized_hero, title_box)]
+            assert area(root / 'shot.bmp', summary_box) == area(original_hero, summary_box), 'missing translated field did not fall back'
+            profiles.unlink()
+
             run(watcharr + 'ODDO')
             assert set(json.loads(cfg_file.read_text())) == {'seerr'}, 'disconnect removed the wrong account'
             Handler.gets.clear()
@@ -247,12 +321,10 @@ def main():
                 dict(name='Owner', role='Manager', pin='', apps=[]),
                 dict(name='Kid', role='Kid', pin='', apps=[]),
             ]))
-            restricted = data / 'profiles/1/media/developer/tvlauncher'
-            restricted.mkdir(parents=True)
-            (restricted / 'discovery.json').write_text(json.dumps(cfg))
-            run('ROURRRDO')
+            (guest / 'discovery.json').write_text(json.dumps(cfg))
+            run('RO' + movie + 'O')
             assert not Handler.gets, 'Kid profile reached Discovery services'
-            print('Discover: title details, Back focus, linking, filtering, requests, ratings, memory-only posters, and Kid isolation passed')
+            print('Discover: details, focus, accounts, filtering, requests, ratings, memory-only posters, library language, and Kid isolation passed')
         finally:
             for httpd in (server, image_server):
                 httpd.shutdown()

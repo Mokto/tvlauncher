@@ -111,6 +111,7 @@ enum Opt {
     AudioLang(&'static str),
     SubMode(&'static str),
     SubLang(&'static str),
+    LibLang(&'static str),
     /// Sort the library tabs by "name" or by date "added".
     LibSort(&'static str),
     RefreshLib,
@@ -386,7 +387,7 @@ impl App {
         let seerr_linked = discovery_config.as_ref().is_some_and(|c| c.seerr.is_some());
         let discovery = discovery_config
             .filter(|_| editing.is_none())
-            .map(|config| discover::Discovery::new(profile_root.clone(), wake, config));
+            .map(|config| discover::Discovery::new(profile_root.clone(), wake, config, prefs.lib_lang.clone()));
         let mut app = App {
             g,
             luna,
@@ -1048,10 +1049,20 @@ impl App {
             .filter(|e| !kid || e.act != Act::JfPlayer)
             .chain(audio)
             .collect();
+        let mut home: Vec<_> = tabs.into_iter().chain(rows).collect();
+        if !kid {
+            let name = crate::lang::name(&self.prefs.lib_lang);
+            home.push(entry(
+                Act::LibLang,
+                "Library language",
+                "Uses this profile's linked Seerr account to translate library titles and summaries. Does not change playback.",
+                text(if name.is_empty() { "Server's choice" } else { &name }),
+            ));
+        }
         let mut cats = vec![
             category("Profile", Icon::Person, self.identity_entries(i)),
             category("Media accounts", Icon::Server, accounts),
-            category("Home & tabs", Icon::Tabs, tabs.into_iter().chain(rows).collect()),
+            category("Home & tabs", Icon::Tabs, home),
             category("Playback", Icon::Play, playback),
         ];
         if kid {
@@ -2115,6 +2126,7 @@ impl App {
                 .g
                 .text(self.g.f_label, "Left / Right to move   OK to drop   Back to cancel", 0);
         }
+        self.translate_focused_title();
         self.draw(focus);
     }
 
@@ -2258,7 +2270,10 @@ impl App {
             )
         };
 
+        let translation = |key| self.discovery.as_ref().and_then(|d| d.translation(key));
         if let Some(d) = &mut self.detail {
+            let text = d.discover_title().and_then(|(key, _)| translation(key));
+            d.set_translation(text);
             d.draw(g);
             if let Some(discovery) = &self.discovery {
                 discovery.draw_note(g);
@@ -2267,7 +2282,7 @@ impl App {
             return self.draw_dialog();
         }
         if let Some(p) = self.libs.iter_mut().find_map(|l| l.pages.get_mut(&self.tab)) {
-            p.draw(g);
+            p.draw(g, |t| translation(crate::discovery::Key::library(t.key.as_deref()?)?));
             self.draw_top();
             return self.draw_dialog();
         }
@@ -2792,11 +2807,21 @@ impl App {
             set_boot(&self.luna.root, !boot_on(&self.luna.root));
             return self.show_settings();
         }
-        if matches!(act, Act::AudioLang | Act::SubLang) {
-            let (now, none, title) = if act == Act::AudioLang {
-                (&self.prefs.audio_lang, "Server's choice", "Audio language")
-            } else {
-                (&self.prefs.sub_lang, "Same as audio", "Subtitle language")
+        if matches!(act, Act::AudioLang | Act::SubLang | Act::LibLang) {
+            let (now, none, title, choice): (_, _, _, fn(&'static str) -> Opt) = match act {
+                Act::AudioLang => (
+                    &self.prefs.audio_lang,
+                    "Server's choice",
+                    "Audio language",
+                    Opt::AudioLang,
+                ),
+                Act::SubLang => (&self.prefs.sub_lang, "Same as audio", "Subtitle language", Opt::SubLang),
+                _ => (
+                    &self.prefs.lib_lang,
+                    "Server's choice",
+                    "Library language",
+                    Opt::LibLang,
+                ),
             };
             let mut list = vec![(None, none)];
             list.extend(crate::lang::LANGS.iter().map(|l| (Some(l.1), l.0)));
@@ -2806,12 +2831,7 @@ impl App {
                 .map(|(code, name)| {
                     let code = code.unwrap_or("");
                     let mark = if code == now { "   (current)" } else { "" };
-                    let opt = if act == Act::AudioLang {
-                        Opt::AudioLang(code)
-                    } else {
-                        Opt::SubLang(code)
-                    };
-                    (opt, format!("{name}{mark}"))
+                    (choice(code), format!("{name}{mark}"))
                 })
                 .collect();
             return self.show_menu(title, list, sel);
@@ -3169,6 +3189,11 @@ impl App {
             }
             Opt::Quality(m) => {
                 self.prefs.max_mbps = *m;
+                self.prefs.save();
+                return;
+            }
+            Opt::LibLang(c) => {
+                self.prefs.lib_lang = c.to_string();
                 self.prefs.save();
                 return;
             }
