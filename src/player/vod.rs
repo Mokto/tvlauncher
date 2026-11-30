@@ -2,6 +2,7 @@
 //! the units LG's pipeline takes, with the subtitles, the audio tracks and the seeking the file allows; what the TV
 //! cannot play as it is (10-bit H.264, DTS audio, a server that refuses byte ranges) is converted by the server and
 //! read as HLS, as a channel is. Pause, the resume point and the progress reports are the same for both.
+mod sub_choice;
 mod thumbs;
 mod ui;
 
@@ -13,6 +14,7 @@ use crate::ff::lossless;
 use crate::film::{self, extras, Backend, Clock, Event as Note, Item, Track, Why, TICKS};
 use crate::subs::Cue;
 use std::sync::mpsc::{channel, Receiver};
+use sub_choice::Remember;
 use thumbs::Thumbs;
 use ui::*;
 
@@ -69,6 +71,7 @@ struct Start<'a> {
     src: &'a Source,
     start: i64,
     fresh: bool,
+    remember: Option<&'a Remember>,
 }
 
 /// How long the card counts down before the next episode starts.
@@ -138,7 +141,7 @@ fn hls_run(url: &str, skip_s: f64) -> Run {
 impl Player {
     /// Plays `it` full screen until Back. Gives where it stopped, in ticks, and how it ended. `countdown`: the next
     /// episode's card comes up when the credits begin.
-    pub fn film(&mut self, g: &Gfx, it: &Item, countdown: bool) -> (i64, After) {
+    fn film(&mut self, g: &Gfx, it: &Item, countdown: bool, remember: Option<&Remember>) -> (i64, After) {
         let mut osd = Osd::new(g, it);
         let mode = film::direct_mode();
         let forced = |why: &str| format!("Direct Play is forced, and this file cannot be played as it is: {why}");
@@ -182,6 +185,7 @@ impl Player {
                 src: &src,
                 start: at,
                 fresh,
+                remember,
             };
             let out = self.vod(run, &mut osd, &mut choice, &mut events, &mut thumbs, &mut up);
             fresh = false;
@@ -351,9 +355,15 @@ impl Player {
             src,
             start,
             fresh,
+            remember,
         } = run_of;
         let direct = matches!(src, Source::File(_));
         let tracks = self.tracks(it, src);
+        let save_subs = |primary, second| {
+            if let Err(e) = remember.map(|r| r.save(&tracks, primary, second)).transpose() {
+                log(&format!("film: could not save subtitle choice: {e}"));
+            }
+        };
         let mut btns = vec![];
         if !tracks.subs.is_empty() {
             btns.push(Btn::Subs);
@@ -367,7 +377,6 @@ impl Player {
         btns.extend([Btn::Options, Btn::Info]);
         osd.set_buttons(g, &btns);
         let (mut shown, mut second_shown) = (Shown::default(), Shown::default());
-        // The first run picks the tracks the viewer's language settings and the server's choice lead to.
         if !choice.init {
             choice.init = true;
             let langs = film::LANGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -420,15 +429,19 @@ impl Player {
                     server: s.server,
                 });
             }
+            if let Some(saved) = remember.and_then(|r| r.restore(&tracks)) {
+                (choice.sub, choice.second) = saved;
+            }
             log(&format!(
-                "film: starts with audio {:?} ({audio_lang:?}) and subtitle {:?}",
+                "film: starts with audio {:?} ({audio_lang:?}) and subtitle {:?}, second {:?}",
                 choice.audio,
-                choice.sub.map(|s| s.index)
+                choice.sub.map(|s| s.index),
+                choice.second.map(|s| s.index)
             ));
         }
-        let mut loading: Option<Receiver<Subtitles>> = None;
-        let fetch = |sel: SubSel| -> Receiver<Subtitles> {
-            let (tx, rx) = channel();
+        let mut loading = None;
+        let fetch = |sel: SubSel, save: bool| {
+            let (tx, rx) = channel::<Subtitles>();
             let (backend, id, source) = (it.backend.clone(), it.id.clone(), it.source.clone());
             let track = it.subs.iter().find(|t| t.index == sel.index).cloned();
             std::thread::spawn(move || {
@@ -438,11 +451,13 @@ impl Player {
                 };
                 let _ = tx.send((sel, got));
             });
-            rx
+            (rx, save)
         };
+        let received =
+            |(rx, save): &(Receiver<Subtitles>, bool)| rx.try_recv().ok().map(|(sel, got)| (sel, got, *save));
         // A server-served subtitle chosen before this run is loaded once and kept; the file's own come with the run.
         if choice.sub.is_some_and(|s| s.server) && events.is_empty() {
-            loading = choice.sub.map(&fetch);
+            loading = choice.sub.map(|s| fetch(s, false));
         }
         if !choice.sub.is_some_and(|s| s.server) {
             events.clear();
@@ -457,7 +472,7 @@ impl Player {
         let mut loading_second = choice
             .second
             .filter(|s| s.server && second_events.is_empty())
-            .map(&fetch);
+            .map(|s| fetch(s, false));
         let start_s = start / TICKS;
         // Before the pipeline loads: the receiver link is set up as it connects.
         let (lossless_mode, _armed) = match src {
@@ -794,18 +809,22 @@ impl Player {
                                 choice.second = sel;
                                 second_events.clear();
                                 second_shown.reset();
-                                loading_second = sel.filter(|s| s.server).map(&fetch);
+                                loading_second = sel.filter(|s| s.server).map(|s| fetch(s, true));
                                 if loading_second.is_some() {
                                     osd.note(g, "Loading second subtitles...");
-                                } else if sel.is_some() {
-                                    smp.retire();
-                                    return Vod::Seek(pos);
+                                } else {
+                                    save_subs(choice.sub, sel);
+                                    if sel.is_some() {
+                                        smp.retire();
+                                        return Vod::Seek(pos);
+                                    }
                                 }
                             }
                             Some(Pick::Sub(None)) => {
                                 let embedded = choice.sub.is_some_and(|s| !s.server);
                                 choice.sub = None;
                                 loading = None;
+                                save_subs(None, None);
                                 events.clear();
                                 shown.reset();
                                 if embedded {
@@ -813,14 +832,20 @@ impl Player {
                                     return Vod::Seek(pos);
                                 }
                             }
-                            Some(Pick::Sub(Some(sel))) if Some(sel) == choice.sub => loading = None,
+                            Some(Pick::Sub(Some(sel)))
+                                if Some(sel) == choice.sub && (!sel.server || !events.is_empty()) =>
+                            {
+                                loading = None;
+                                save_subs(choice.sub, choice.second.filter(|_| loading_second.is_none()));
+                            }
                             Some(Pick::Sub(Some(sel))) if sel.server => {
                                 osd.note(g, "Loading subtitles...");
-                                loading = Some(fetch(sel));
+                                loading = Some(fetch(sel, true));
                             }
                             Some(Pick::Sub(Some(sel))) => {
                                 // A track of the file is read with the video: the run starts again here with it.
                                 choice.sub = Some(sel);
+                                save_subs(choice.sub, choice.second.filter(|_| loading_second.is_none()));
                                 events.clear();
                                 smp.retire();
                                 return Vod::Seek(pos);
@@ -995,12 +1020,15 @@ impl Player {
                 smp.retire();
                 return self.or_server(g, osd, direct, &e, pos);
             }
-            if let Some((sel, got)) = loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Some((sel, got, save)) = loading.as_ref().and_then(received) {
                 loading = None;
                 match got {
                     Ok(c) if !c.is_empty() => {
                         *events = Events::from_cues(c);
                         choice.sub = Some(sel);
+                        if save {
+                            save_subs(choice.sub, choice.second.filter(|_| loading_second.is_none()));
+                        }
                         shown.reset();
                         ass = None;
                         ass_layer.clear();
@@ -1016,11 +1044,14 @@ impl Player {
                 second_events.clear();
                 second_shown.reset();
             }
-            if let Some((_, got)) = loading_second.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Some((_, got, save)) = loading_second.as_ref().and_then(received) {
                 loading_second = None;
                 match got {
                     Ok(c) if !c.is_empty() => {
                         *second_events = Events::from_cues(c);
+                        if save {
+                            save_subs(choice.sub, choice.second);
+                        }
                         osd.say(g, None);
                     }
                     result => {
@@ -1253,7 +1284,8 @@ pub fn child_in(root: &str, spec: &str) -> ExitCode {
     };
     let mut it = it;
     loop {
-        let (pos, after) = p.film(&g, &it, prefs.next_ep == "countdown");
+        let remember = Remember::new(&profile_root, &it, spec);
+        let (pos, after) = p.film(&g, &it, prefs.next_ep == "countdown", remember.as_ref());
         log(&format!(
             "film: stopped at {} s{}",
             pos / TICKS,
