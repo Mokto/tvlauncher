@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0](https://github.com/Mokto/tvlauncher/compare/v0.5.0...v0.6.0) (2026-11-30)
+
+
+### Features
+
+* add Discover tab with Seerr recommendations, requests and optional Watcharr history ([#30](https://github.com/Mokto/tvlauncher/issues/30)) ([6356ac2](https://github.com/Mokto/tvlauncher/commit/6356ac2938acd28f4d03fb4b05783a664d356b17))
+* add per-profile library metadata language ([#32](https://github.com/Mokto/tvlauncher/issues/32)) ([b920f0d](https://github.com/Mokto/tvlauncher/commit/b920f0d19d411d0d366c962b256a68ac8d990ed0))
+* let managers delete profiles ([#34](https://github.com/Mokto/tvlauncher/issues/34)) ([a9cbfb3](https://github.com/Mokto/tvlauncher/commit/a9cbfb3650736142c7243b14bfc8a437ec8548be))
+* snooze Continue watching cards ([#35](https://github.com/Mokto/tvlauncher/issues/35)) ([c5428c5](https://github.com/Mokto/tvlauncher/commit/c5428c524626185e6d87fe128ac15f576ae3b118))
+
+
+### Bug Fixes
+
+* keep the FFmpeg source tarball in the CI cache and fail release without it ([#29](https://github.com/Mokto/tvlauncher/issues/29)) ([ca37183](https://github.com/Mokto/tvlauncher/commit/ca37183d68c02031659844b34be21ca69dfc8079))
+* open Continue watching on the title page and start resumed playback without stalling ([#31](https://github.com/Mokto/tvlauncher/issues/31)) ([8d04f28](https://github.com/Mokto/tvlauncher/commit/8d04f2875ce8415c82b50250d314e89d9d7d0066))
+* remember subtitle choices per title and profile ([#33](https://github.com/Mokto/tvlauncher/issues/33)) ([0850461](https://github.com/Mokto/tvlauncher/commit/0850461f3f626c6394b00012e90574868d150bc8))
+* turn the search bar into a plain heading and wrap result captions ([#27](https://github.com/Mokto/tvlauncher/issues/27)) ([a3e76c0](https://github.com/Mokto/tvlauncher/commit/a3e76c075e490abec963b436b774bf99f65ccd6e))
+
 ## [0.5.0](https://github.com/Mokto/tvlauncher/compare/v0.4.0...v0.5.0) (2026-11-28)
 
 
