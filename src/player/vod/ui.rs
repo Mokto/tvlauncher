@@ -1624,8 +1624,15 @@ fn draw_over(g: &Gfx, osd: &mut Osd, pos_s: i64, paused: bool, seeking: Option<S
     }
     let geom = osd.draw(g, pos_s, paused, seeking, over.menu.is_some());
     let bar = geom.as_ref();
-    if over.loading.is_some() {
-        spinner(g, W / 2.0, H / 2.0 - 60.0, 30.0, osd.started.elapsed().as_secs_f32());
+    if let Some(l) = over.loading {
+        let cy = H / 2.0 - 60.0;
+        let label = osd.stage.set(g, g.f_sub, l.stage);
+        let w = label.map_or(160.0, |t| (t.w as f32 + 56.0).max(160.0));
+        g.rounded((W - w) / 2.0, cy - 54.0, w, 144.0, 12.0, BLACK, 0.88);
+        spinner(g, W / 2.0, cy, 30.0, osd.started.elapsed().as_secs_f32());
+        if let Some(t) = label {
+            g.put(Some(t), (W - t.w as f32) / 2.0, cy + 46.0, WHITE, 1.0);
+        }
     }
     if let (Some(b), true) = (bar, seeking.is_some()) {
         let w = 420.0;
@@ -1777,7 +1784,8 @@ pub fn up_frame(g: &Gfx, card: &mut UpCard, left: f32, of: f32) {
 }
 
 /// `--film-shot out.bmp [what] [backdrop]` draws the controls over a stand-in picture (no player).
-/// Modes: `seek`, `seek-no-thumb`, `buttons`, `options`, `subs`, `info`, `next`, `load`, `load-fade`, `bitmap`, `bitmap-hidden`.
+/// Modes: `seek`, `seek-no-thumb`, `buttons`, `options`, `subs`, `info`, `next`, `load`, `load-fade`, `buffering`,
+/// `bitmap`, `bitmap-hidden`.
 pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
     let it = Item {
         backend: film::Backend::Jellyfin(crate::jellyfin::Config::default()),
@@ -2006,7 +2014,10 @@ pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
         thumb: backdrop.or(demo_thumb.as_ref()).filter(|_| what == "seek"),
         ass: None,
         look,
-        loading: None,
+        loading: (what == "buffering").then_some(Loading {
+            stage: "Stream is arriving too slowly",
+            full: false,
+        }),
         up: (what == "next").then_some((&mut card, 6.4, 10.0)),
     };
     draw_over(g, &mut osd, 1234, what == "options", seeking, over);

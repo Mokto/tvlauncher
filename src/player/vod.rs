@@ -81,6 +81,21 @@ fn preroll_ready([audio, video]: [i64; 2], has_audio: bool, fed_video: bool, at_
     (video >= 700_000_000 && (!has_audio || audio >= 300_000_000)) || (fed_video && at_limit)
 }
 
+fn source_starved([audio, video]: [i64; 2], playhead: i64, has_audio: bool, input_empty: bool) -> bool {
+    let low = playhead + 100_000_000;
+    input_empty && (video <= low || (has_audio && audio <= low))
+}
+
+#[cfg(test)]
+#[test]
+fn starvation_needs_an_empty_input_and_a_low_track() {
+    let fed = [1_080_000_000, 1_500_000_000];
+    assert!(source_starved(fed, 1_000_000_000, true, true));
+    assert!(!source_starved(fed, 1_000_000_000, true, false));
+    assert!(!source_starved(fed, 1_000_000_000, false, true));
+    assert!(source_starved([fed[1], fed[0]], 1_000_000_000, false, true));
+}
+
 #[cfg(test)]
 #[test]
 fn preroll_can_start_when_audio_blocks_the_next_picture() {
@@ -612,9 +627,9 @@ impl Player {
         let mut clock = Clock::default();
         let (mut pending, mut refused) = (None::<crate::ts::Au>, 0);
         let (mut last, mut tick) = ([0i64; 2], Instant::now());
-        // The pipeline's own buffer filled with pictures: a very high bit rate reaches that before 0.7 s of them.
-        let (mut video_full, mut fed_video) = (false, false);
+        let (mut started, mut fed_video) = (false, false);
         let (mut paused, mut eof) = (false, false);
+        let mut buffering: Option<Instant> = None;
         let mut seek: Option<(i64, Instant)> = None;
         let mut menu: Option<Menu> = None;
         // A held Left or Right, its speed step, where the seek began, and when Info was last made.
@@ -736,14 +751,18 @@ impl Player {
                     break Vod::Exit(pos, false);
                 }
             } else if toggle {
-                if clock.running() || paused {
+                if started {
                     paused = !paused;
                     log(&format!(
                         "film: {} at {} s",
                         if paused { "paused" } else { "resumed" },
                         pos / TICKS
                     ));
-                    if paused {
+                    if buffering.is_some() {
+                        if !paused {
+                            buffering = Some(Instant::now());
+                        }
+                    } else if paused {
                         unsafe { (smp.pause)(smp.obj) };
                         clock.hold();
                     } else {
@@ -1061,6 +1080,7 @@ impl Player {
                     }
                 }
             }
+            let mut video_full = false;
             loop {
                 let au = match pending.take() {
                     Some(a) => a,
@@ -1099,7 +1119,7 @@ impl Player {
                             eof = true;
                             break;
                         }
-                        Some(Feed::End(e)) if direct && !clock.running() => {
+                        Some(Feed::End(e)) if direct && !started => {
                             smp.retire();
                             return Vod::Server(pos, "The file could not be read", e);
                         }
@@ -1117,7 +1137,8 @@ impl Player {
                 }
                 match smp.feed(&au) {
                     Fed::Ok => {
-                        last[au.video as usize] = au.pts_ns;
+                        let fed = &mut last[au.video as usize];
+                        *fed = (*fed).max(au.pts_ns);
                         fed_video |= au.video;
                     }
                     Fed::Full => {
@@ -1133,16 +1154,37 @@ impl Player {
                     }
                 }
             }
+            let playhead = clock.now().as_nanos() as i64;
             // A packet past the read-ahead cap can sit in front of the video needed for preroll.
-            let at_limit = eof || pending.as_ref().is_some_and(|au| au.pts_ns > AHEAD_NS);
-            let enough = preroll_ready(last, audio.is_some(), fed_video, at_limit);
-            if !clock.running() && !paused && (enough || video_full) {
+            let at_limit = eof || pending.as_ref().is_some_and(|au| au.pts_ns > playhead + AHEAD_NS);
+            let ahead = last.map(|pts| pts - playhead);
+            let enough = preroll_ready(ahead, audio.is_some(), fed_video, at_limit) || video_full;
+            if !started && enough {
+                started = true;
                 clock.run();
                 let ok = unsafe { (smp.play)(smp.obj) } & 0xff;
                 log(&format!("film: Play {ok}"));
                 osd.finish_opening();
                 osd.say(g, None);
                 film::report(it, Note::Progress, pos, false, direct, false);
+            } else if !paused {
+                if let Some(since) = buffering {
+                    // A blocked packet can't clear while the decoder or playhead is paused.
+                    if enough || pending.is_some() {
+                        buffering = None;
+                        unsafe { (smp.play)(smp.obj) };
+                        clock.run();
+                        log(&format!("film: buffer refilled at {} s", pos / TICKS));
+                    } else if since.elapsed() >= Duration::from_secs(40) {
+                        smp.retire();
+                        return self.vod_fail(g, osd, "The stream stopped delivering enough data.", pos);
+                    }
+                } else if started && source_starved(last, playhead, audio.is_some(), !eof && pending.is_none()) {
+                    clock.hold();
+                    unsafe { (smp.pause)(smp.obj) };
+                    buffering = Some(Instant::now());
+                    log(&format!("film: buffering at {} s", pos / TICKS));
+                }
             }
             // LG made no write to its ES renderer: its DD+ route is not in pass-through on this output (TV speakers, or
             // a receiver without DD+). Start again without the carrier.
@@ -1197,9 +1239,13 @@ impl Player {
                 thumb,
                 ass: ass.as_ref().map(|_| &ass_layer),
                 look: choice.look,
-                loading: (!clock.running() && !paused).then_some(Loading {
-                    stage: "Buffering",
-                    full: fresh,
+                loading: (!paused && !clock.running()).then_some(Loading {
+                    stage: if buffering.is_some_and(|since| since.elapsed() >= Duration::from_secs(3)) {
+                        "Stream is arriving too slowly"
+                    } else {
+                        "Buffering"
+                    },
+                    full: fresh && !started,
                 }),
                 up: match (up.card.as_mut(), up_left, seek) {
                     (Some(c), Some(l), None) if !up.dismissed => Some((c, l, UP_SECS as f32)),
@@ -1212,7 +1258,7 @@ impl Player {
                 level,
             });
             vframe(g, osd, pos / TICKS, paused, seeking, over);
-            if !clock.running() && !paused && t.elapsed() > Duration::from_secs(40) {
+            if !started && t.elapsed() > Duration::from_secs(40) {
                 smp.retire();
                 return if direct {
                     Vod::Server(pos, "The file gave no picture", "the file gave no pictures".into())
