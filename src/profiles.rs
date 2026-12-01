@@ -35,6 +35,7 @@ pub struct Profile {
     pub role: Role,
     pub pin: String,
     pub apps: Vec<String>,
+    pub recap_search: bool,
 }
 
 impl Profile {
@@ -46,7 +47,12 @@ impl Profile {
             role,
             pin: String::new(),
             apps: vec![],
+            recap_search: role != Role::Kid,
         }
+    }
+
+    pub fn allows_recap_search(&self) -> bool {
+        self.role != Role::Kid && self.recap_search
     }
 
     pub fn allows(&self, app: &str) -> bool {
@@ -100,6 +106,7 @@ pub fn load(root: &str) -> io::Result<Vec<Profile>> {
                     pin,
                     apps,
                     avatar,
+                    recap_search: role != Role::Kid && p["recapSearch"].as_bool().unwrap_or(true),
                 })
             })
             .collect::<Option<_>>()?;
@@ -114,7 +121,7 @@ pub fn save(root: &str, list: &[Profile]) -> io::Result<()> {
     let shifted = list.iter().enumerate().any(|(i, p)| p.slot != i);
     let list: Vec<_> = list
         .iter()
-        .map(|p| json!({"slot": p.slot, "name": p.name, "role": p.role.label(), "pin": p.pin, "apps": p.apps, "avatar": p.avatar}))
+        .map(|p| json!({"slot": p.slot, "name": p.name, "role": p.role.label(), "pin": p.pin, "apps": p.apps, "avatar": p.avatar, "recapSearch": p.allows_recap_search()}))
         .collect();
     // Older launchers must not interpret a shifted roster as directory indices.
     let roster = if shifted {
@@ -182,13 +189,21 @@ mod tests {
         let mut list = load(root).unwrap();
         assert_eq!(data_root(root, 0), root);
         assert!(list[0].allows("any"));
+        assert!(list[0].allows_recap_search());
+        list[0].recap_search = false;
         let mut kid = Profile::new(1, "Kids".into(), Role::Kid);
         kid.apps.push("allowed".into());
         kid.pin = "0123".into();
         kid.avatar = 4;
+        kid.recap_search = true;
+        assert!(!kid.allows_recap_search());
         list.push(kid);
+        list.push(Profile::new(2, "Guest".into(), Role::Adult));
         save(root, &list).unwrap();
         let list = load(root).unwrap();
+        assert!(!list[0].allows_recap_search());
+        assert!(!list[1].allows_recap_search());
+        assert!(list[2].allows_recap_search());
         assert!(!list[1].allows("new"));
         assert!(list[1].allows("allowed"));
         assert_eq!(list[1].pin, "0123");
@@ -196,6 +211,10 @@ mod tests {
         assert_ne!(data_root(root, 0), data_root(root, 1));
         let path = format!("{root}{DIR}/profiles.json");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored[1]["recapSearch"] = true.into();
+        std::fs::write(&path, stored.to_string()).unwrap();
+        assert!(!load(root).unwrap()[1].allows_recap_search());
         std::fs::write(path, "[]").unwrap();
         assert!(load(root).is_err());
         std::fs::remove_dir_all(dir).unwrap();
@@ -217,6 +236,9 @@ mod tests {
         )
         .unwrap();
         let mut list = load(root).unwrap();
+        assert!(list[0].allows_recap_search());
+        assert!(list[1].allows_recap_search());
+        assert!(!list[2].allows_recap_search());
         for p in &list {
             let data = format!("{}{DIR}", data_root(root, p.slot));
             fs::create_dir_all(&data).unwrap();

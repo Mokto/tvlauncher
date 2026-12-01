@@ -1780,6 +1780,7 @@ pub fn up_frame(g: &Gfx, card: &mut UpCard, left: f32, of: f32) {
 /// Modes: `seek`, `seek-no-thumb`, `buttons`, `options`, `subs`, `info`, `next`, `load`, `load-fade`, `bitmap`, `bitmap-hidden`.
 pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
     let it = Item {
+        clip: false,
         backend: film::Backend::Jellyfin(crate::jellyfin::Config::default()),
         audio: vec![],
         subs: vec![],
@@ -1959,6 +1960,7 @@ pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
         level: 2,
     });
     let next = Item {
+        clip: false,
         name: "The Lighthouse Keeper".into(),
         sub: "Harbour Lights   S2 E6".into(),
         backend: film::Backend::Jellyfin(crate::jellyfin::Config::default()),

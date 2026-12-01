@@ -621,7 +621,9 @@ impl Player {
         let (mut scrub, mut level, mut seek_from) = (None::<Scrub>, 0u8, 0i64);
         let mut taps = SeekTaps::default();
         let mut info_at = Instant::now();
-        let page_name = if it.series.is_some() {
+        let page_name = if it.clip {
+            "Back to title"
+        } else if it.series.is_some() {
             "Go to series"
         } else {
             "Go to the film's page"
@@ -1284,7 +1286,7 @@ pub fn child_in(root: &str, spec: &str) -> ExitCode {
     };
     let mut it = it;
     loop {
-        let remember = Remember::new(&profile_root, &it, spec);
+        let remember = (!it.clip).then(|| Remember::new(&profile_root, &it, spec)).flatten();
         let (pos, after) = p.film(&g, &it, prefs.next_ep == "countdown", remember.as_ref());
         log(&format!(
             "film: stopped at {} s{}",
@@ -1295,6 +1297,9 @@ pub fn child_in(root: &str, spec: &str) -> ExitCode {
                 " (finished)"
             }
         ));
+        if it.clip {
+            break;
+        }
         match after {
             After::Stopped => break,
             After::Page => {

@@ -322,6 +322,17 @@ impl App {
         }
     }
 
+    pub(super) fn toggle_recap_search(&mut self, i: usize) {
+        if self.profiles[i].role == Role::Kid {
+            return;
+        }
+        let mut list = self.profiles.clone();
+        list[i].recap_search = !list[i].recap_search;
+        if self.update_profiles(list) {
+            self.show_settings();
+        }
+    }
+
     fn update_profiles(&mut self, list: Vec<Profile>) -> bool {
         match profiles::save(&self.luna.root, &list) {
             Ok(()) => {

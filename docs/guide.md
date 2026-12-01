@@ -82,6 +82,8 @@ A **Continue watching on Plex** row with what your Plex account is in the middle
 
 ## Playing films
 
+**Local trailers:** Put a trailer in a `trailers/` subfolder beside a movie or under its `Season 02/` folder in Jellyfin. For Plex, use a `Trailers/` subfolder and enable local assets in the library settings. Refresh the title or show on the server if it doesn't pick up a new file. Open the title in tvlauncher for **Trailer**, or select a season and go Up to **S2 trailer**. The button appears only if the signed-in media server supplies a local trailer for that movie or season. It plays in the built-in player without touching watch history or resume points. No YouTube lookup or Seerr account is required.
+
 The profile’s **Playback → Play in the launcher** switch (on by default) makes the launcher's own player play Jellyfin and Plex titles instead of opening Native Jelly or PlxNative. OK in Continue watching or a library tab opens the title's page, one page that scrolls down. Continue watching opens the exact movie or episode you selected, with **Resume** focused and a visible **From the start** button when there's a saved position:
 
 - **The top**, over the backdrop: the title's logo (its name when the server has none, or an empty one), *Movie* or *TV Show* with genres and age rating, the resolution and Dolby Vision or HDR, the scores the server has (TMDB on Jellyfin; Rotten Tomatoes, audience, TMDB or IMDb on Plex), the overview, the date, length and sound, director and three actors at the right, and *Play* (or *Resume · 0:42:10*), *From the start* when there is a resume point, and a watched mark (OK marks it watched or not). A series' *Play* is its next episode (the one begun, else the one after the last watched).
@@ -114,6 +116,12 @@ The page comes from the server (`detail.rs`): the title, its similar titles, a s
 - **Checked without a TV:** `cargo test --release` covers the NAL and ADTS framing, the audio mix, the subtitle parsers, the queue, the title parsing for both servers and the stream addresses. `tvlauncher --direct <url> [seconds [audio [subtitle]]]` reads a file the way the player does and counts what comes out, which is how Matroska and MP4 files with H.264, H.265, AC-3, E-AC-3, AAC, FLAC and TrueHD audio and SRT and ASS subtitles were tried against a local server. `--film-shot out.bmp [seek|seek-no-thumb|buttons|options|subs|info|next|load|bitmap|bitmap-hidden] [backdrop]` draws the controls in that state over a stand-in picture or the supplied 16:9 image, and `sh tools/film-sim.sh "3:enter,5:enter,7:right,16:esc,17:esc"` runs the whole player on a desktop against a fake Jellyfin and a fake player library, with those keys pressed at those seconds (pause, resume, seek, track menu, subtitles, reports). What only the TV can show, and has not been checked: that LG’s decoder accepts these streams, seeking, Dolby Vision, and picture subtitles. On the TV, writing `film:<item>` (a Jellyfin id, or `plex:<server>:<rating key>`) to `/tmp/tvlauncher-spawn` starts a film from SSH, and `/tmp/tvlauncher-player.log` is the player's log.
 
 When a film is being converted by the server, **Info → Why** shows whether Direct Play was turned off or why the player switched to server conversion. It shows a short explanation, not the raw device or network error.
+
+### Season recaps
+
+To watch a Season 1 recap before Season 2, add `Season 02/extras/Recap of Season 1.mp4` in Jellyfin or `Season 02/Other/Recap of Season 1.mp4` in Plex. Make sure the server lists it as a season extra with the title `Recap of Season 1`. Select Season 2 and go Up to **Recap of Season 1**. As with trailers, the player starts from the beginning and does not update watch history or queue the next episode. Season 1 and Specials have no recap action.
+
+If there’s no local recap, **Find recap on YouTube** opens search results in the TV’s YouTube app without selecting a video. It’s on by default for Adult and Manager profiles. A manager can turn it off for individual profiles under **Settings → Profiles → [profile] → Playback → YouTube recap search**. Kid profiles can only use curated recaps from their own media account; this setting does not restrict access to YouTube outside the launcher.
 
 ## Hiding and moving apps
 
