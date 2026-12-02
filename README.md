@@ -85,7 +85,10 @@ The built-in player uses LG’s hardware decoder when the TV supports the stream
 
 The optional receiver path is **passthrough, not decoding**: it swaps the audio bursts produced by LG’s pipeline while LG keeps the playback clock. It supports DTS and DTS-HD MA; **TrueHD (including Atmos), DTS:X and high-bitrate DTS-HD MA** need the optional high-bitrate eARC kernel module. Without the module, TrueHD falls back to AC-3 and DTS tracks can fall back to a lower-rate stream or the DTS core.
 
-Enable **Profiles → [profile] → Playback → Lossless audio to a receiver** and set LG’s **Digital Sound Output** to **Pass Through**. The module is separate, under **This TV → Receiver setup**. It checks the running kernel before loading and has only been tested on the LG C1 with firmware **03.53.45**. The author has verified tvlauncher’s passthrough on a real receiver. [Native Jelly PR #46](https://github.com/sostk/native-jelly/pull/46) documents the original implementation and its receiver test results.
+Enable **Profiles → [profile] → Playback → Lossless audio to a receiver** and set LG’s **Digital Sound Output** to **Pass Through**. The module is separate, under **This TV → Receiver setup**. It checks the running kernel before loading.
+
+- **LG C1, 03.53.45:** The author verified tvlauncher’s passthrough on a receiver. [Native Jelly PR #46](https://github.com/sostk/native-jelly/pull/46) documents the original implementation and receiver tests.
+- **LG C1, 03.51.16:** A [community test](https://www.reddit.com/r/webos/comments/1y7k7d1/comment/19tbs6wy5drtx/?context=3) played a DTS:X demo from Jellyfin in tvlauncher’s built-in player. The Samsung HW-Q950A displayed DTS:X. TrueHD Atmos was not reported on this firmware.
 
 ## Build and contribute
 
