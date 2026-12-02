@@ -86,9 +86,30 @@ pub fn direct_mode() -> u8 {
     DIRECT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What is played: a film or one episode.
+#[derive(Clone, Copy)]
+pub enum Clip {
+    Trailer,
+    Recap(i64),
+}
+
+impl Clip {
+    pub fn spec(self, id: &str) -> String {
+        match self {
+            Self::Trailer => format!("trailer:{id}"),
+            Self::Recap(n) => format!("recap:{n}:{id}"),
+        }
+    }
+
+    fn is_recap_of(name: &Value, season: i64) -> bool {
+        name.as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&format!("Recap of Season {season}")))
+    }
+}
+
+/// What is played: a film, an episode or a clip.
 pub struct Item {
     pub backend: Backend,
+    pub clip: bool,
     pub audio: Vec<Track>,
     /// Text subtitles only: the server can hand those over as SRT; picture subtitles (PGS, VobSub) only the file
     /// itself carries.
@@ -124,25 +145,52 @@ pub enum Why {
 
 /// The item to play for what Home passes to the player process: a Jellyfin item id, or `plex:<server>:<rating key>`.
 pub fn resolve(root: &str, spec: &str) -> Result<Item, Why> {
+    let (clip, spec) = if let Some(id) = spec.strip_prefix("trailer:") {
+        (Some(Clip::Trailer), id)
+    } else if let Some(rest) = spec.strip_prefix("recap:") {
+        let (season, id) = rest
+            .split_once(':')
+            .ok_or_else(|| Why::Failed("Invalid recap.".into()))?;
+        let season = season
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Why::Failed("Invalid recap season.".into()))?;
+        (Some(Clip::Recap(season)), id)
+    } else {
+        (None, spec)
+    };
     // `<spec>@<seconds>` starts there (a test hook for the spawn file). Playing reports progress, so the server's resume point moves.
-    if let Some((spec, at)) = spec.rsplit_once('@') {
+    if let Some((spec, at)) = spec.rsplit_once('@').filter(|_| clip.is_none()) {
         let at: i64 = at.parse().map_err(|_| Why::Failed("Bad start time.".into()))?;
         return resolve(root, spec).map(|it| Item {
             resume: at * TICKS,
             ..it
         });
     }
-    match spec.strip_prefix("plex:").and_then(|r| r.split_once(':')) {
+    let mut item = match spec.strip_prefix("plex:").and_then(|r| r.split_once(':')) {
         Some((server, key)) => {
             let cfg = crate::plex::Config::load(root).ok_or_else(|| Why::Failed("Not signed in to Plex.".into()))?;
-            plex::resolve(root, &cfg, server, key)
+            if let Some(clip) = clip {
+                plex::resolve_clip(root, &cfg, server, key, clip)
+            } else {
+                plex::resolve(root, &cfg, server, key)
+            }
         }
         None => {
             let cfg =
                 crate::jellyfin::Config::load(root).ok_or_else(|| Why::Failed("Not signed in to Jellyfin.".into()))?;
-            jellyfin::resolve(&cfg, spec)
+            if let Some(clip) = clip {
+                jellyfin::resolve_clip(&cfg, spec, clip)
+            } else {
+                jellyfin::resolve(&cfg, spec)
+            }
         }
+    }?;
+    if clip.is_some() {
+        (item.clip, item.resume, item.series) = (true, 0, None);
     }
+    Ok(item)
 }
 
 /// The episode that follows `it` in its series, if it is an episode and not the last.
@@ -186,6 +234,9 @@ pub enum Event {
 /// The last one is waited for so the process does not exit first; the others go out on a thread. `direct` says how
 /// the title is played, `done` that it played to the end.
 pub fn report(it: &Item, event: Event, ticks: i64, paused: bool, direct: bool, done: bool) {
+    if it.clip {
+        return;
+    }
     let (item, backend) = (it.summary(), it.backend.clone());
     let wait = event == Event::Stop;
     let send = move || {

@@ -319,6 +319,14 @@ impl Tile {
     }
 }
 
+pub fn search_item(key: String, query: &str) -> Item {
+    let mut it = Item::new(key, APP.into(), Kind::App, None);
+    let target = format!("q={}", crate::plex::encode(query));
+    // inAppSearchParams uses contentTarget on stock LG YouTube, but target on YouTube AdFree.
+    it.params = Some(json!({ "contentTarget": target, "target": target }));
+    it
+}
+
 fn cache_file(root: &str) -> String {
     format!("{root}{DIR}/cache/youtube.json")
 }
@@ -577,6 +585,15 @@ mod tests {
         assert_eq!(t[0].progress, 0.0);
         assert!((t[1].progress - 0.42).abs() < 1e-6);
         assert_eq!(logged_in(&v).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn recap_search_asks_the_youtube_app_for_results_not_a_video() {
+        let it = search_item("jf:s1".into(), "Été & Friends season 1 recap official");
+        assert_eq!(it.id, APP);
+        assert_eq!(it.key, "jf:s1");
+        let query = "q=%C3%89t%C3%A9%20%26%20Friends%20season%201%20recap%20official";
+        assert_eq!(it.params.unwrap(), json!({"contentTarget": query, "target": query}));
     }
 
     #[test]

@@ -32,17 +32,46 @@ fn next_episode(list: &[Value]) -> Option<&Value> {
         .or(list.first())
 }
 
-pub fn resolve(root: &str, cfg: &crate::plex::Config, server: &str, key: &str) -> Result<Item, Why> {
-    // The address the library tab last reached the server at first: asking plex.tv and trying each address again
-    // takes seconds.
-    let known = crate::library::cached_views(root, crate::library::PLEX)
+fn cached_connection(root: &str, cfg: &crate::plex::Config, server: &str) -> Option<Conn> {
+    crate::library::cached_views(root, crate::library::PLEX)
         .into_iter()
         .find_map(|v| match v.src {
             crate::library::Source::Plex { base, token } if v.server == server => Some(cfg.conn(&base, &token)),
             _ => None,
         })
         .filter(|c| c.get_json("/identity", 3).is_ok())
-        .and_then(|c| Some((meta(&c, key).ok()?, c)));
+}
+
+pub fn local_extras(conn: &Conn, id: &str) -> Result<Value, String> {
+    let mut v = conn.get_json(&format!("/library/metadata/{id}/extras"), 5)?;
+    Ok(v["MediaContainer"]["Metadata"].take())
+}
+
+pub fn clip_in(conn: &Conn, list: &Value, wanted: Clip) -> Option<Item> {
+    list.as_array()?.iter().find_map(|clip| {
+        let part = &clip["Media"][0]["Part"][0];
+        let matches = match wanted {
+            Clip::Trailer => clip["subtype"] == "trailer",
+            Clip::Recap(n) => clip["subtype"] != "trailer" && Clip::is_recap_of(&clip["title"], n),
+        };
+        (matches
+            && part["file"].as_str().is_some_and(|p| !p.is_empty())
+            && part["key"].as_str().is_some_and(|p| p.starts_with("/library/")))
+        .then(|| item_from(conn, clip))
+        .flatten()
+    })
+}
+
+pub fn resolve_clip(root: &str, cfg: &crate::plex::Config, server: &str, id: &str, clip: Clip) -> Result<Item, Why> {
+    let conn = cached_connection(root, cfg, server)
+        .map_or_else(|| crate::plex::connect(cfg, server), Ok)
+        .map_err(Why::Failed)?;
+    clip_in(&conn, &local_extras(&conn, id).map_err(Why::Failed)?, clip)
+        .ok_or_else(|| Why::Failed("This clip is no longer available.".into()))
+}
+
+pub fn resolve(root: &str, cfg: &crate::plex::Config, server: &str, key: &str) -> Result<Item, Why> {
+    let known = cached_connection(root, cfg, server).and_then(|c| Some((meta(&c, key).ok()?, c)));
     let (o, conn) = match known {
         Some(k) => k,
         None => {
@@ -130,6 +159,7 @@ pub fn item_from(conn: &Conn, o: &Value) -> Option<Item> {
     }
     Some(Item {
         backend: Backend::Plex(conn.clone()),
+        clip: false,
         audio,
         subs,
         default_audio,
@@ -260,6 +290,32 @@ mod tests {
             { "id": 5, "index": 4, "streamType": 3, "codec": "pgs", "displayTitle": "French (PGS)" },
             { "id": 6, "index": 5, "streamType": 3, "codec": "ass", "displayTitle": "French (ASS)" },
           ] }] }] })
+    }
+
+    #[test]
+    fn picks_only_a_local_plex_trailer() {
+        let mut clip = movie();
+        clip["type"] = json!("clip");
+        let part = &mut clip["Media"][0]["Part"][0];
+        part["file"] = json!("/movies/Film/Trailers/Trailer.mp4");
+        clip["subtype"] = json!("interview");
+        assert!(clip_in(&conn(), &json!([clip.clone()]), Clip::Trailer).is_none());
+        clip["subtype"] = json!("trailer");
+        let mut remote = clip.clone();
+        remote["Media"][0]["Part"][0]["file"] = Value::Null;
+        remote["ratingKey"] = json!("100");
+        assert!(clip_in(&conn(), &json!([remote.clone()]), Clip::Trailer).is_none());
+        assert_eq!(
+            clip_in(&conn(), &json!([remote, clip.clone()]), Clip::Trailer)
+                .unwrap()
+                .id,
+            "42"
+        );
+        clip["subtype"] = json!("other");
+        clip["title"] = json!("Recap of Season 1");
+        let extras = json!([clip]);
+        assert!(clip_in(&conn(), &extras, Clip::Recap(2)).is_none());
+        assert_eq!(clip_in(&conn(), &extras, Clip::Recap(1)).unwrap().id, "42");
     }
 
     #[test]

@@ -559,6 +559,10 @@ impl App {
             .is_some_and(|i| self.profiles[i].role == Role::Kid)
     }
 
+    fn allows_recap_search(&self) -> bool {
+        self.editing.is_none() && self.active.is_some_and(|i| self.profiles[i].allows_recap_search())
+    }
+
     fn can_launch(&self, item: &Item) -> bool {
         self.editing.is_none()
             && self.active.is_some_and(|i| {
@@ -1054,11 +1058,19 @@ impl App {
         if !kid {
             accounts.extend(self.discovery_entries());
         }
-        let playback = player
+        let mut playback: Vec<_> = player
             .into_iter()
             .filter(|e| !kid || e.act != Act::JfPlayer)
             .chain(audio)
             .collect();
+        if !kid {
+            playback.push(entry(
+                Act::RecapSearch,
+                "YouTube recap search",
+                "If a season has no local recap, let this profile search in the YouTube app.",
+                Value::Switch(self.profiles[i].allows_recap_search()),
+            ));
+        }
         let mut home: Vec<_> = tabs.into_iter().chain(rows).collect();
         if !kid {
             let name = crate::lang::name(&self.prefs.lib_lang);
@@ -1352,6 +1364,7 @@ impl App {
         src: library::Source,
     ) {
         let mut page = detail::Page::new(backend, title, pre, src, self.wake, self.profile_root.clone());
+        page.allow_recap_search = self.allows_recap_search();
         if let Some(d) = &mut self.discovery {
             d.clear_note();
             page.enable_discovery(d.has_seerr(), d.has_watcharr());
@@ -1401,6 +1414,13 @@ impl App {
         match a {
             detail::Act::Discover => self.more_like(),
             detail::Act::Track => self.discover_track(),
+            detail::Act::Clip(clip, parent) => self.play_clip(clip, &parent),
+            detail::Act::FindRecap if self.allows_recap_search() => {
+                if let Some((page, query)) = self.detail.as_ref().and_then(|d| Some((d, d.recap_search_query()?))) {
+                    self.luna.launch(&youtube::search_item(page.watch_key(), &query));
+                }
+            }
+            detail::Act::FindRecap => {}
             detail::Act::Play(spec) => {
                 let watch = self.detail_watch_key();
                 if self.film(&spec) {
@@ -1492,6 +1512,21 @@ impl App {
         let mut it = Item::new(format!("jf:{id}"), self.jf_app(), Kind::Watch, Some(name.to_string()));
         it.params = Some(serde_json::json!({ "itemId": id, "userId": jf.cfg.user_id, "serverId": jf.cfg.server_id }));
         Some(it)
+    }
+
+    fn play_clip(&mut self, clip: crate::film::Clip, parent: &str) {
+        if self.active.is_none() || self.editing.is_some() {
+            return;
+        }
+        let spec = clip.spec(parent);
+        if !self.luna.root.is_empty() {
+            log(&format!("play: {spec}"));
+            return;
+        }
+        let code = crate::player::run_child(self.win, self.wake, &["--film", &spec], &self.profile_root, false);
+        if code.is_some_and(|status| status != 0) {
+            self.show_menu("Could not play the clip", vec![(Opt::Close, "OK".into())], 0);
+        }
     }
 
     /// Plays a Jellyfin or Plex title in the launcher's own player (a process of its own, see `player::run_child`).
@@ -2838,6 +2873,7 @@ impl App {
                 Act::RemovePin => Some(Opt::RemovePin(i)),
                 Act::DeleteProfile => Some(Opt::ConfirmDeleteProfile(i)),
                 Act::AllowedApp(n) => return self.toggle_allowed_app(i, n),
+                Act::RecapSearch => return self.toggle_recap_search(i),
                 _ => None,
             };
             if let Some(option) = option {

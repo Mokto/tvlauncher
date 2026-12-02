@@ -5,8 +5,41 @@ use crate::jellyfin::Config;
 use serde_json::{json, Value};
 
 fn json_of(cfg: &Config, path: &str) -> Result<Value, Why> {
-    let body = cfg.get_within(path, 15).map_err(Why::Failed)?;
-    serde_json::from_slice(&body).map_err(|e| Why::Failed(e.to_string()))
+    json_bytes(cfg.get_within(path, 15).map_err(Why::Failed)?).map_err(Why::Failed)
+}
+
+pub fn local_clip(cfg: &Config, id: &str, clip: Clip) -> Result<Option<Value>, String> {
+    let kind = match clip {
+        Clip::Trailer => "LocalTrailers",
+        Clip::Recap(_) => "SpecialFeatures",
+    };
+    let list = json_bytes(cfg.get_within(&format!("/Items/{id}/{kind}?userId={}", cfg.user_id), 5)?)?;
+    Ok(list
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|item| {
+                item["Id"].as_str().is_some_and(|id| !id.is_empty())
+                    && match clip {
+                        Clip::Trailer => true,
+                        Clip::Recap(n) => item["MediaType"] == "Video" && Clip::is_recap_of(&item["Name"], n),
+                    }
+            })
+        })
+        .cloned())
+}
+
+fn json_bytes(body: Vec<u8>) -> Result<Value, String> {
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+pub fn resolve_clip(cfg: &Config, parent: &str, clip: Clip) -> Result<Item, Why> {
+    let clip = local_clip(cfg, parent, clip).map_err(Why::Failed)?;
+    let item = clip.and_then(|clip| {
+        let id = clip["Id"].as_str()?;
+        let details = json_of(cfg, &format!("/Users/{}/Items/{id}", cfg.user_id)).unwrap_or(clip);
+        item_from(cfg, &details)
+    });
+    item.ok_or_else(|| Why::Failed("This clip is no longer available.".into()))
 }
 
 /// The item to play for `id`: itself for a film or an episode, the next episode to watch for a series or season.
@@ -93,6 +126,7 @@ pub fn item_from(cfg: &Config, o: &Value) -> Option<Item> {
     let default = |k: &str| o["MediaSources"][0][k].as_i64().filter(|i| *i >= 0);
     Some(Item {
         backend: Backend::Jellyfin(cfg.clone()),
+        clip: false,
         audio: tracks("Audio", false),
         subs: tracks("Subtitle", true),
         default_audio: default("DefaultAudioStreamIndex"),

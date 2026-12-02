@@ -8,6 +8,7 @@
 //! answered for its list, so it never wakes a media server either.
 use crate::data::DIR;
 use crate::discovery::Translation;
+use crate::film::{self, Clip};
 use crate::gfx::*;
 use crate::jellyfin::clip;
 use crate::library::{Source, Title};
@@ -81,6 +82,7 @@ pub struct Related {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Info {
+    movie: bool,
     pub series: bool,
     pub episode: bool,
     pub genres: Vec<String>,
@@ -130,6 +132,7 @@ pub struct Streams {
 pub struct Ep {
     pub id: String,
     pub season: i64,
+    season_id: String,
     pub season_name: String,
     pub no: i64,
     pub name: String,
@@ -164,6 +167,8 @@ pub enum Got {
 pub enum Act {
     /// Play this spec (see [`Backend::spec`]).
     Play(String),
+    Clip(Clip, String),
+    FindRecap,
     /// Mark this id (a film, an episode or a whole series) watched (true) or not.
     Mark(String, bool),
     /// Open the page of this title (a related one).
@@ -701,12 +706,14 @@ const EP_FIELDS: &[&str] = &[
     "PremiereDate",
     "Primary",
     "RunTimeTicks",
+    "SeasonId",
     "SeasonName",
     "UserData",
     "duration",
     "index",
     "originallyAvailableAt",
     "parentIndex",
+    "parentRatingKey",
     "parentTitle",
     "ratingKey",
     "summary",
@@ -1155,6 +1162,7 @@ fn jf_info(o: &Value) -> Info {
     let series = o["Type"] == "Series";
     Info {
         key: None,
+        movie: o["Type"] == "Movie",
         series,
         episode: o["Type"] == "Episode",
         genres: o["Genres"]
@@ -1242,6 +1250,7 @@ fn plex_info(o: &Value) -> Info {
         .map(String::from);
     Info {
         key: None,
+        movie: o["type"] == "movie",
         series: o["type"] == "show",
         episode: o["type"] == "episode",
         genres: tags("Genre"),
@@ -1289,6 +1298,7 @@ fn jf_ep(o: &Value) -> Option<Ep> {
     Some(Ep {
         id: o["Id"].as_str()?.into(),
         season: o["ParentIndexNumber"].as_i64().unwrap_or(1),
+        season_id: s("SeasonId"),
         season_name: s("SeasonName"),
         no: o["IndexNumber"].as_i64().unwrap_or(0),
         name: s("Name"),
@@ -1314,6 +1324,7 @@ fn plex_ep(o: &Value) -> Option<Ep> {
     Some(Ep {
         id: o["ratingKey"].as_str()?.into(),
         season: o["parentIndex"].as_i64().unwrap_or(1),
+        season_id: s("parentRatingKey"),
         season_name: s("parentTitle"),
         no: num("index"),
         name: s("title"),
@@ -1479,6 +1490,12 @@ struct Lay {
     end: f32,
 }
 
+#[derive(Default)]
+struct Clips {
+    trailer: bool,
+    recap: bool,
+}
+
 pub struct Page {
     pub backend: Backend,
     root: String,
@@ -1487,6 +1504,9 @@ pub struct Page {
     src: Source,
     title: Title,
     rx: Option<Receiver<Got>>,
+    clips_rx: Option<(String, Receiver<Clips>)>,
+    clips: HashMap<String, Clips>,
+    pub allow_recap_search: bool,
     info: Option<Info>,
     seasons: Vec<Season>,
     note: Option<Tex>,
@@ -1550,6 +1570,9 @@ impl Page {
             pre,
             src,
             title,
+            clips_rx: None,
+            clips: HashMap::new(),
+            allow_recap_search: false,
             info: None,
             seasons: vec![],
             note: None,
@@ -1617,12 +1640,80 @@ impl Page {
     }
 
     pub fn busy(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.clips_rx.is_some()
+    }
+
+    fn clip_target(&self) -> Option<(&str, Option<i64>)> {
+        let info = self.info.as_ref()?;
+        if info.movie {
+            return Some((&self.id, None));
+        }
+        let ep = self.seasons.get(self.season)?.eps.first()?;
+        (ep.season > 0 && !ep.season_id.is_empty()).then_some((&ep.season_id, Some(ep.season)))
+    }
+
+    pub fn recap_search_query(&self) -> Option<String> {
+        if !self.allow_recap_search {
+            return None;
+        }
+        let (id, season) = self.clip_target()?;
+        let previous = season?.checked_sub(1).filter(|n| *n > 0)?;
+        if self.clips.get(id)?.recap {
+            return None;
+        }
+        Some(format!("{} season {previous} recap official", self.title.name))
+    }
+
+    fn poll_clips(&mut self) {
+        if let Some((id, rx)) = &self.clips_rx {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                result => {
+                    self.clips.insert(id.clone(), result.unwrap_or_default());
+                    self.clips_rx = None;
+                    self.stale = true;
+                }
+            }
+        }
+        let Some((id, season)) = self.clip_target() else { return };
+        if self.clips.contains_key(id) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (backend, id, wake) = (self.backend.clone(), id.to_string(), self.wake);
+        self.clips_rx = Some((id.clone(), rx));
+        std::thread::spawn(move || {
+            let recap = season.filter(|n| *n > 1).map(|n| Clip::Recap(n - 1));
+            let found = match backend {
+                Backend::Jellyfin(c) => {
+                    let has = |clip| film::jellyfin::local_clip(&c, &id, clip).ok().flatten().is_some();
+                    Clips {
+                        trailer: has(Clip::Trailer),
+                        recap: recap.is_some_and(has),
+                    }
+                }
+                _ => backend
+                    .plex_conn()
+                    .ok()
+                    .and_then(|c| {
+                        let extras = film::plex::local_extras(&c, &id).ok()?;
+                        let has = |clip| film::plex::clip_in(&c, &extras, clip).is_some();
+                        Some(Clips {
+                            trailer: has(Clip::Trailer),
+                            recap: recap.is_some_and(has),
+                        })
+                    })
+                    .unwrap_or_default(),
+            };
+            let _ = tx.send(found);
+            unsafe { SDL_PushEvent(&mut Event::new(wake)) };
+        });
     }
 
     /// What the server sent: `Some(true)` when the title is not one this page shows (the media app should),
     /// `Some(false)` when the page has new details.
     pub fn poll(&mut self, g: &Gfx) -> Option<bool> {
+        self.poll_clips();
         let got = match self.rx.as_ref()?.try_recv() {
             Ok(g) => g,
             Err(TryRecvError::Empty) => return None,
@@ -1819,6 +1910,32 @@ impl Page {
                     label: g.text(g.f_menu, "Watch history", 0),
                     caption: None,
                     act: Act::Track,
+                });
+            }
+        }
+        if let Some(((id, season), clips)) = self.clip_target().and_then(|t| Some((t, self.clips.get(t.0)?))) {
+            let mut button = |clip, title: &str| {
+                b.push(Btn {
+                    icon: Icon::Play,
+                    label: g.text(g.f_menu, title, 0),
+                    caption: None,
+                    act: Act::Clip(clip, self.backend.spec(id, false)),
+                })
+            };
+            if clips.trailer {
+                button(
+                    Clip::Trailer,
+                    &season.map_or_else(|| "Trailer".into(), |n| format!("S{n} trailer")),
+                );
+            }
+            if let Some(previous) = season.filter(|n| *n > 1).map(|n| n - 1).filter(|_| clips.recap) {
+                button(Clip::Recap(previous), &format!("Recap of Season {previous}"));
+            } else if self.recap_search_query().is_some() {
+                b.push(Btn {
+                    icon: Icon::Search,
+                    label: g.text(g.f_menu, "Find recap on YouTube", 0),
+                    caption: g.text(g.f_label, "Opens the YouTube app", 0),
+                    act: Act::FindRecap,
                 });
             }
         }
@@ -2023,6 +2140,7 @@ impl Page {
                             self.pics.remove(&p);
                         }
                         self.season = s;
+                        self.stale = true;
                         let eps = &self.seasons[s].eps;
                         self.ep = eps.iter().position(|e| !e.played).unwrap_or(0);
                         self.eps_tex.clear();
@@ -2042,7 +2160,16 @@ impl Page {
     /// OK: the focused button's action, play the focused episode, open a related title, or show all of About.
     pub fn tap(&mut self) -> Option<Act> {
         match self.focus {
-            Focus::Buttons => self.buttons.get(self.btn).map(|b| b.act.clone()),
+            Focus::Buttons => match &self.buttons.get(self.btn)?.act {
+                Act::Clip(_, parent)
+                    if !self
+                        .clip_target()
+                        .is_some_and(|(id, _)| self.backend.spec(id, false) == *parent) =>
+                {
+                    None
+                }
+                act => Some(act.clone()),
+            },
             Focus::Eps => self.ep_ref().map(|e| Act::Play(self.backend.spec(&e.id, e.played))),
             Focus::Related => self
                 .info
@@ -2384,16 +2511,24 @@ impl Page {
             g.put(Some(n), MARGIN, Y_BUTTONS + 16.0 + dy, DIM, a);
             return;
         }
-        let mut x = MARGIN;
-        let y = Y_BUTTONS + dy;
-        for (i, b) in self.buttons.iter().enumerate() {
-            let on = !self.away && self.focus == Focus::Buttons && i == self.btn;
-            let (bg, ba, fg) = if on { (WHITE, 1.0, BLACK) } else { (SHEER, 0.2, TEXT) };
-            let w = if b.label.is_some() {
-                34.0 + 34.0 + 14.0 + texw(&b.label) + 40.0
+        let width = |b: &Btn| {
+            if b.label.is_some() {
+                122.0 + texw(&b.label)
             } else {
                 BTN_H
-            };
+            }
+        };
+        let focused = (!self.away && self.focus == Focus::Buttons).then_some(self.btn);
+        let mut x = MARGIN;
+        if let Some(i) = focused {
+            let right = self.buttons.iter().take(i + 1).map(|b| width(b) + 18.0).sum::<f32>();
+            x -= (2.0 * MARGIN + right - 18.0 - W).max(0.0);
+        }
+        let y = Y_BUTTONS + dy;
+        for (i, b) in self.buttons.iter().enumerate() {
+            let on = focused == Some(i);
+            let (bg, ba, fg) = if on { (WHITE, 1.0, BLACK) } else { (SHEER, 0.2, TEXT) };
+            let w = width(b);
             g.rounded(x, y, w, BTN_H, BTN_H / 2.0, bg, ba * a);
             if b.label.is_some() {
                 g.icon(b.icon, x + 30.0, y + (BTN_H - 34.0) / 2.0, 34.0, fg, a);
@@ -2403,18 +2538,13 @@ impl Page {
             }
             x += w + 18.0;
         }
-        if let Some(b) = self
-            .buttons
-            .get(self.btn)
-            .filter(|_| !self.away && self.focus == Focus::Buttons)
-        {
-            g.put(
-                b.caption.as_ref(),
-                x + 8.0,
-                y + (BTN_H - texh(&b.caption)) / 2.0,
-                DIM,
-                a,
-            );
+        if let Some(b) = focused.and_then(|i| self.buttons.get(i)) {
+            let (x, y) = if x + 8.0 + texw(&b.caption) <= W - MARGIN {
+                (x + 8.0, y + (BTN_H - texh(&b.caption)) / 2.0)
+            } else {
+                (MARGIN, y + BTN_H + 8.0)
+            };
+            g.put(b.caption.as_ref(), x, y, DIM, a);
         }
     }
 
@@ -2707,6 +2837,7 @@ mod tests {
         Ep {
             id: format!("{season}x{no}"),
             season,
+            season_id: format!("s{season}"),
             season_name: String::new(),
             no,
             name: String::new(),
@@ -2718,6 +2849,15 @@ mod tests {
             progress: 0.0,
             still: None,
         }
+    }
+
+    #[test]
+    fn episode_cache_keeps_both_providers_season_ids() {
+        let jf = trim(&json!({"episodes":{"Items":[{"Id":"e1","SeasonId":"s2"}]}}));
+        let plex =
+            trim(&json!({"episodes":{"MediaContainer":{"Metadata":[{"ratingKey":"12","parentRatingKey":"21"}]}}}));
+        assert_eq!(episodes(true, &jf)[0].season_id, "s2");
+        assert_eq!(episodes(false, &plex)[0].season_id, "21");
     }
 
     #[test]

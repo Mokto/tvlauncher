@@ -15,6 +15,7 @@ pub enum Act {
     RemovePin,
     DeleteProfile,
     AllowedApp(usize),
+    RecapSearch,
     None,
     Jellyfin,
     JfApp,

@@ -35,7 +35,7 @@ sleep 1
 [ "$#" -gt 0 ] || set -- '6:esc,7:esc'
 for keys do
   FILM_KEYS="$keys" DYLD_INSERT_LIBRARIES=build/fake-sf/libplayerAPIs.so.1 DYLD_LIBRARY_PATH=build/fake-sf \
-    LAUNCHER_ROOT="$R" target/release/tvlauncher --film-sim m1
+    LAUNCHER_ROOT="$R" target/release/tvlauncher --film-sim "${FILM_SPEC:-m1}"
 done
 echo "--- what the server heard:"
 grep -E "REPORT|RANGE|TILE" "$D/server.log" | cut -c1-160
