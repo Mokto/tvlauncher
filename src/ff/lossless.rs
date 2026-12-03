@@ -101,8 +101,93 @@ pub fn silent_route(frames: i32) -> bool {
     if writes > 0 || UNAVAILABLE.swap(true, Ordering::AcqRel) {
         return false;
     }
+    report_requests();
     set_on(false);
     true
+}
+
+/// LG's renderer requests (`'R'` ioctls) made while the carrier is on, one entry per `(fd, request)`. Logged when the
+/// route proves silent, so a model whose pipeline does not write the C1's way shows what it does write instead.
+struct Request {
+    fd: i32,
+    req: u32,
+    count: u32,
+    first: [u32; 10],
+    last: [u32; 10],
+}
+static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+
+fn note_request(fd: i32, req: u32, arg: *const u32) {
+    if (req >> 8) & 0xff != u32::from(b'R') || !ON.load(Ordering::Acquire) {
+        return;
+    }
+    let mut words = [0u32; 10];
+    if req & 0x4000_0000 != 0 && !arg.is_null() {
+        let n = (((req >> 16) & 0x3fff) / 4).min(10) as usize;
+        for (i, w) in words.iter_mut().take(n).enumerate() {
+            // SAFETY: the request's size field says the caller passed at least `n` words for the kernel to read.
+            *w = unsafe { arg.add(i).read_unaligned() };
+        }
+    }
+    let Ok(mut seen) = REQUESTS.lock() else { return };
+    if let Some(r) = seen.iter_mut().find(|r| r.fd == fd && r.req == req) {
+        r.count += 1;
+        r.last = words;
+    } else if seen.len() < 32 {
+        seen.push(Request {
+            fd,
+            req,
+            count: 1,
+            first: words,
+            last: words,
+        });
+    }
+}
+
+fn report_requests() {
+    let log = crate::sdl::log;
+    log(&format!(
+        "lossless: no DD+ write to swap (other sizes {}); renderer requests while the carrier was on:",
+        OTHER.load(Ordering::Relaxed)
+    ));
+    let seen = REQUESTS.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
+    for r in &seen {
+        let path =
+            std::fs::read_link(format!("/proc/self/fd/{}", r.fd)).map_or("?".into(), |p| p.display().to_string());
+        log(&format!(
+            "lossless: fd {} ({path}) req {:#010x} x{} first {:08x?} last {:08x?}",
+            r.fd, r.req, r.count, r.first, r.last
+        ));
+    }
+    let lg: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            Some(format!(
+                "{} {}",
+                e.file_name().to_str()?,
+                std::fs::read_link(e.path()).ok()?.display()
+            ))
+        })
+        .filter(|s| s.contains(" /dev/lg/"))
+        .collect();
+    log(&format!("lossless: open LG devices: {}", lg.join(", ")));
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let libs: std::collections::BTreeSet<&str> = maps
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(5))
+        .filter(|p| {
+            p.contains(".so")
+                && ["kadp", "lxa", "aud", "gst", "media", "starfish"]
+                    .iter()
+                    .any(|k| p.contains(k))
+        })
+        .collect();
+    log(&format!(
+        "lossless: audio libraries: {}",
+        libs.into_iter().collect::<Vec<_>>().join(" ")
+    ));
 }
 
 /// The app sandbox has its own `/dev`; root-lg adds an `earc_route` node there, but the module's
@@ -132,6 +217,9 @@ pub fn set_on(on: bool) -> bool {
     for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED] {
         LAST_FAILED.store(false, Ordering::Relaxed);
         c.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut r) = REQUESTS.lock() {
+        r.clear();
     }
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
     *lease = None;
@@ -730,6 +818,7 @@ pub unsafe extern "C" fn ioctl(
     req: std::ffi::c_ulong,
     arg: *mut std::ffi::c_void,
 ) -> std::ffi::c_int {
+    note_request(fd, req as u32, arg.cast());
     let es = req == 0x4028_5207 && !arg.is_null() && unsafe { *arg.cast::<u32>().add(8) } == 1;
     if es {
         es_swap(arg.cast());
@@ -835,6 +924,35 @@ mod tests {
         super::es_swap(w.as_mut_ptr());
         assert_ne!(super::CURRENT.lock().unwrap().as_deref().unwrap()[20], first);
         super::set_on(false);
+    }
+
+    #[test]
+    fn renderer_requests_are_recorded_per_fd_and_request() {
+        let _g = globals();
+        super::set_on(true);
+        let mut w = [0u32; 10];
+        w[2] = 4096;
+        super::note_request(7, 0x4028_522b, w.as_ptr());
+        w[2] = 8192;
+        super::note_request(7, 0x4028_522b, w.as_ptr());
+        super::note_request(7, 0x8004_5201, w.as_ptr());
+        super::note_request(7, 0x5401, w.as_ptr());
+        {
+            let seen = super::REQUESTS.lock().unwrap();
+            let got: Vec<_> = seen.iter().map(|r| (r.req, r.count, r.first[2], r.last[2])).collect();
+            assert_eq!(
+                got,
+                [(0x4028_522b, 2, 4096, 8192), (0x8004_5201, 1, 0, 0)],
+                "read-only args are not read"
+            );
+        }
+        super::set_on(false);
+        assert!(super::REQUESTS.lock().unwrap().is_empty());
+        super::note_request(7, 0x4028_522b, w.as_ptr());
+        assert!(
+            super::REQUESTS.lock().unwrap().is_empty(),
+            "nothing is recorded with the carrier off"
+        );
     }
 
     #[test]
