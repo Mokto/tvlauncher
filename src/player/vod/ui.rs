@@ -267,6 +267,7 @@ pub struct Osd {
     total: Option<Tex>,
     total_s: i64,
     at: Label,
+    clock: Label,
     ends: Label,
     delta: Label,
     up_hint: Option<Tex>,
@@ -313,6 +314,7 @@ impl Osd {
             total: g.text(g.f_sub, &film::clock(total_s), 0),
             total_s,
             at: Label::default(),
+            clock: Label::default(),
             ends: Label::default(),
             delta: Label::default(),
             up_hint: g.text(g.f_label, "Up to seek bar", 0),
@@ -447,6 +449,14 @@ impl Osd {
         if seeking.is_none() && !self.controls_visible(paused) {
             self.focus = None;
             return None;
+        }
+        let wall_time = unsafe { libc::time(std::ptr::null_mut()) } as i64;
+        if let Some(t) = self.clock.set(g, g.f_sub, &hm(wall_time)) {
+            let (px, py) = (18.0, 9.0);
+            let w = t.w as f32 + 2.0 * px;
+            let (x, y) = (W - MARGIN - w, 48.0);
+            g.rounded(x, y, w, t.h as f32 + 2.0 * py, 12.0, BLACK, 0.78);
+            g.put(Some(t), x + px, y + py, WHITE, 1.0);
         }
         if paused && seeking.is_none() && self.focus.is_none() && !panel {
             let d = 132.0;
@@ -590,8 +600,7 @@ impl Osd {
         }
         if self.total_s > 0 && seeking.is_none() {
             let left = (self.total_s - shown).max(0);
-            let now = unsafe { libc::time(std::ptr::null_mut()) } as i64;
-            let text = format!("Ends at {}", super::super::hm(now + left));
+            let text = format!("Ends at {}", hm(wall_time + left));
             if let Some(t) = self.ends.set(g, g.f_small, &text) {
                 g.put(Some(t), x, button_y + 18.0, DIM, 1.0);
             }
