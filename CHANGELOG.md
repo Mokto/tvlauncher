@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.0](https://github.com/Mokto/tvlauncher/compare/v0.6.0...v0.7.0) (2026-12-03)
+
+
+### Features
+
+* play local trailers and season recaps in the launcher player ([#37](https://github.com/Mokto/tvlauncher/issues/37)) ([e07a7a8](https://github.com/Mokto/tvlauncher/commit/e07a7a88a16735f7e4ebba72f01a1eed931bf409))
+* show local time in the film player controls ([#42](https://github.com/Mokto/tvlauncher/issues/42)) ([325d72c](https://github.com/Mokto/tvlauncher/commit/325d72ca3d49d3b9a68b5b19277fbe813a6b51c2))
+
+
+### Bug Fixes
+
+* pause and show Buffering when the film stream runs dry ([#38](https://github.com/Mokto/tvlauncher/issues/38)) ([6da2c35](https://github.com/Mokto/tvlauncher/commit/6da2c3509340a8847f649421047d0f736360638f))
+
 ## [0.6.0](https://github.com/Mokto/tvlauncher/compare/v0.5.0...v0.6.0) (2026-11-30)
 
 
