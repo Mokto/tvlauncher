@@ -1467,6 +1467,7 @@ fn info_lines(
         (Source::Server(_), _) => "as the server sends it",
         (_, lossless::Mode::TrueHd) => "unconverted to the receiver (TrueHD as MAT)",
         (_, lossless::Mode::Dts) => "unconverted to the receiver (DTS)",
+        (_, lossless::Mode::Dts192) => "unconverted to the receiver (DTS-HD on 192 kHz PCM, test)",
         (_, lossless::Mode::DtsCore) => "the DTS core, unconverted to the receiver",
         (Source::File(d), _) => match d.info.audio.iter().find(|a| Some(i64::from(a.stream)) == choice.audio) {
             Some(a) if a.how == crate::ff::demux::How::Convert => "converted to Dolby Digital on the TV",

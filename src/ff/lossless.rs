@@ -682,6 +682,13 @@ pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// One DTS-HD frame as the type IV burst of [`dtshd_burst`], little-endian S16 for a 192 kHz stereo PCM stream.
+pub fn dts192_burst(frame: &[u8], core_len: usize) -> Option<Vec<u8>> {
+    let mut b = dtshd_burst(frame, core_len, false)?;
+    b.chunks_exact_mut(2).for_each(|p| p.swap(0, 1));
+    Some(b)
+}
+
 // ---- which route a title takes ------------------------------------------------------------------------------------
 
 /// How a title's audio goes to the receiver.
@@ -693,6 +700,8 @@ pub enum Mode {
     Dts,
     /// The DTS core as IEC 61937 in a stereo PCM stream.
     DtsCore,
+    /// DTS-HD as IEC 61937 type IV bursts in a 192 kHz stereo PCM stream (experimental, `/tmp/tvlauncher-dts192`).
+    Dts192,
     /// TrueHD (Atmos) as MAT bursts on the HBR carrier.
     TrueHd,
 }
@@ -805,6 +814,7 @@ pub fn arm(kind: Kind) -> (Mode, Armed) {
     let receiver = RECEIVER.load(Ordering::Acquire);
     let mode = match kind {
         Kind::Dts if dts_native() => Mode::Off,
+        Kind::Dts if receiver && std::path::Path::new("/tmp/tvlauncher-dts192").exists() => Mode::Dts192,
         Kind::Dts if receiver && available() => Mode::Dts,
         Kind::Dts if receiver => Mode::DtsCore,
         Kind::TrueHd if receiver && available() && hbr_available() => Mode::TrueHd,
@@ -1101,6 +1111,21 @@ mod tests {
             pts.extend(mat.au(&au, 5_000 + i64::from(k) * 833_333).unwrap());
         }
         assert_eq!(pts, vec![5_000, 5_000 + 32_000_000, 5_000 + 64_000_000]);
+    }
+
+    #[test]
+    fn dts192_burst_is_the_type_iv_burst_little_endian_and_takes_a_1536k_core() {
+        let mut frame = vec![0x7f, 0xfe, 0x80, 0x01];
+        frame.resize(2044, 0x5a);
+        frame[2043] = 0x11;
+        let be = super::dtshd_burst(&frame, 2044, false).unwrap();
+        let le = super::dts192_burst(&frame, 2044).unwrap();
+        assert_eq!(le.len(), 8192);
+        assert_eq!(&le[..8], &[0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x02, be[7], be[6]]);
+        assert!(be
+            .chunks(2)
+            .zip(le.chunks(2))
+            .all(|(b, l)| b[0] == l[1] && b[1] == l[0]));
     }
 
     #[test]

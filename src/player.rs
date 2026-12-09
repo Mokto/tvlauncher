@@ -440,6 +440,7 @@ fn payload_base(app: &str, window: &str, video: Codec, audio: Option<Codec>) -> 
         audio.is_some(),
         pcm = match audio {
             Some(Codec::Pcm) => r#","pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#.to_string(),
+            Some(Codec::Pcm192) => r#","pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":192,"bitsPerSample":16}"#.to_string(),
             // As Kodi's webOS pipeline declares it (`MediaPipelineWebOS.cpp`).
             Some(Codec::Dts(ch)) => format!(r#","dtsInfo":{{"channels":{ch},"frequency":48}}"#),
             _ => String::new(),

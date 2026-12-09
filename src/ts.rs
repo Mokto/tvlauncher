@@ -13,6 +13,8 @@ pub enum Codec {
     Eac3,
     /// Stereo 48 kHz PCM: what the DTS core as IEC 61937 bursts is declared as (`ff::lossless`).
     Pcm,
+    /// Stereo 192 kHz PCM: the carrier for DTS-HD as IEC 61937 type IV bursts (`ff::lossless`, experimental).
+    Pcm192,
     /// DTS, DTS-HD or DTS:X as it is, with its channel count: only on a TV whose own decoder takes DTS
     /// (`ff::lossless::dts_native`).
     Dts(u8),
@@ -29,7 +31,7 @@ impl Codec {
             Codec::Aac => "AAC",
             Codec::Ac3 => "AC3",
             Codec::Eac3 => "AC3 PLUS",
-            Codec::Pcm => "PCM",
+            Codec::Pcm | Codec::Pcm192 => "PCM",
             Codec::Dts(_) => "DTS",
         }
     }
