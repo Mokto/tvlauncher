@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0](https://github.com/Mokto/tvlauncher/compare/v0.7.0...v0.8.0) (2026-12-09)
+
+
+### Features
+
+* **lossless:** log LG's renderer requests when the carrier gets no write ([#43](https://github.com/Mokto/tvlauncher/issues/43)) ([0e2ec3f](https://github.com/Mokto/tvlauncher/commit/0e2ec3fc4fddedbe0fae78a3c6d2e818186a0db7))
+* **player:** faster hold seek and subtler chapter marks ([#49](https://github.com/Mokto/tvlauncher/issues/49)) ([17abde6](https://github.com/Mokto/tvlauncher/commit/17abde6455f79673e20b8b2812dc28aae60b5af5))
+
 ## [0.7.0](https://github.com/Mokto/tvlauncher/compare/v0.6.0...v0.7.0) (2026-12-03)
 
 
