@@ -685,7 +685,7 @@ pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
 /// One DTS-HD frame as the type IV burst of [`dtshd_burst`], little-endian S16 for a 192 kHz stereo PCM stream.
 pub fn dts192_burst(frame: &[u8], core_len: usize) -> Option<Vec<u8>> {
     let mut b = dtshd_burst(frame, core_len, false)?;
-    b.chunks_exact_mut(2).for_each(|p| p.swap(0, 1));
+    b.as_chunks_mut::<2>().0.iter_mut().for_each(|p| p.swap(0, 1));
     Some(b)
 }
 
