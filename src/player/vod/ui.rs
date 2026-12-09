@@ -145,14 +145,14 @@ impl Scrub {
     }
 
     /// Seconds of film a second of holding moves, by how long the key has been held: none at first (a tap), then
-    /// faster in steps, so that a whole film takes a quarter of a minute.
+    /// faster in steps, so that a whole film takes about ten seconds.
     fn rate(held: f64) -> (f64, u8) {
         match held {
             h if h < 0.45 => (0.0, 0),
-            h if h < 2.0 => (20.0, 1),
-            h if h < 4.0 => (60.0, 2),
-            h if h < 6.0 => (180.0, 3),
-            _ => (480.0, 4),
+            h if h < 1.5 => (25.0, 1),
+            h if h < 3.5 => (75.0, 2),
+            h if h < 5.5 => (225.0, 3),
+            _ => (600.0, 4),
         }
     }
 
@@ -541,7 +541,7 @@ impl Osd {
         if self.total_s > 0 {
             for c in self.chapters.iter().filter(|c| c.start > 0) {
                 let f = (c.start / TICKS) as f32 / self.total_s as f32;
-                g.rounded(bx + bw * f - 2.0, by - 7.0, 4.0, 20.0, 2.0, WHITE, 0.50);
+                g.rounded(bx + bw * f - 1.5, by, 3.0, 6.0, 0.0, rgb(0, 0, 0), 0.6);
             }
         }
         let head = bx + bw * frac;
