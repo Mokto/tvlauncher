@@ -83,7 +83,7 @@ The built-in player uses LG’s hardware decoder when the TV supports the stream
 
 ### DTS, TrueHD and eARC
 
-The optional receiver path is **passthrough, not decoding**: it swaps the audio bursts produced by LG’s pipeline while LG keeps the playback clock. It supports DTS and DTS-HD MA; **TrueHD (including Atmos), DTS:X and high-bitrate DTS-HD MA** need the optional high-bitrate eARC kernel module. Without the module, TrueHD falls back to AC-3 and DTS tracks can fall back to a lower-rate stream or the DTS core.
+The optional receiver path is **passthrough, not decoding**: it swaps the audio bursts produced by LG’s pipeline while LG keeps the playback clock. It supports DTS and DTS-HD MA; **TrueHD (including Atmos), DTS:X and high-bitrate DTS-HD MA** need an eARC link and the optional high-bitrate eARC kernel module. On plain ARC (eARC off) or optical, DTS tracks send the 48 kHz DTS core on LG’s AC-3 pass-through carrier (keeping hardware A/V sync) and TrueHD falls back to AC-3.
 
 Enable **Profiles → [profile] → Playback → Lossless audio to a receiver** and set LG’s **Digital Sound Output** to **Pass Through**. The module is separate, under **This TV → Receiver setup**. It checks the running kernel before loading.
 

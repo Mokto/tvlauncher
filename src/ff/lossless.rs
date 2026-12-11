@@ -18,16 +18,20 @@
 //! for a DD+ title. With the HBR lease ([`set_on`]) LG runs the link at 8 channels x 192 kHz and every chunk is four
 //! times larger, which TrueHD and full-rate DTS-HD need (`hbr/`, the earc_route kernel module).
 //!
-//! The older route, [`dts_core_packet`] + [`dts_iec61937`], sends the DTS core alone as IEC 61937 bursts declared
-//! `PCM`, which any receiver on optical or ARC takes.
+//! On plain ARC (eARC off) and optical, the receiver cannot take 192 kHz DTS-HD bursts; declaring the title `AC3`
+//! gives LG's 48 kHz ES carrier (6144 bytes per 32 ms = three 512-sample DTS core IEC 61937 bursts) with hardware
+//! A/V sync. The older route, [`dts_core_packet`] + [`dts_iec61937`], sends the DTS core alone as IEC 61937 bursts
+//! declared `PCM`, kept as the fallback if the ES carrier gets no writes.
 #![cfg_attr(not(target_arch = "arm"), allow(dead_code))] // the ES hook is ARM only
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 /// LG's DD+ burst on the 192 kHz stereo carrier: 1536 samples x 4 (rate) x 4 bytes.
 pub const CHUNK: usize = 24576;
+/// LG's AC-3 burst on the 48 kHz stereo carrier: 1536 samples x 4 bytes (three 512-sample DTS core bursts).
+pub const AC3_CHUNK: usize = 6144;
 /// One DTS-HD frame's burst at the same carrier: 512 samples x 4 x 4 bytes (IEC 61937 type IV,
 /// repetition period 2048, subtype 2).
 const BURST: usize = 8192;
@@ -40,8 +44,13 @@ const HBR: usize = 4;
 /// `ffmpeg -f lavfi -i anullsrc=r=48000:cl=stereo -c:a eac3 -b:a 96k -f eac3`; every frame of
 /// that encode is identical, so one frame repeats for the whole title.
 pub static SILENT_EAC3: &[u8] = include_bytes!("silent-eac3.bin");
+/// A silent 48 kHz stereo AC-3 frame (1536 samples, 96 kb/s), made with
+/// `ffmpeg -f lavfi -i anullsrc=r=48000:cl=stereo -t 0.032 -c:a ac3 -b:a 96k -f ac3`.
+pub static SILENT_AC3: &[u8] = include_bytes!("silent-ac3.bin");
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Expected incoming LG ES-renderer write size ([CHUNK] for E-AC-3, [AC3_CHUNK] for AC-3).
+static CARRIER_CHUNK: AtomicU32 = AtomicU32::new(CHUNK as u32);
 /// Bursts and writes are HBR-sized (x [`HBR`]).
 static WIDE: AtomicBool = AtomicBool::new(false);
 /// `/dev/earc_route`, open while HBR is on: writing "2" leases eARC to renderer index 1 (LG's main
@@ -208,10 +217,11 @@ fn lease_node_matches() -> std::io::Result<()> {
     }
 }
 
-/// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
-/// requested, takes the earc_route lease BEFORE the Load (LG configures eARC when it connects);
-/// if the lease cannot be taken, stays on the 192 kHz stereo carrier. Returns whether HBR is on.
-pub fn set_on(on: bool) -> bool {
+/// Start or stop swapping LG's ES writes; both clear the queue and the counters. With `carrier`
+/// set to [CHUNK], takes the earc_route lease BEFORE the Load when available (LG configures eARC
+/// when it connects); with [AC3_CHUNK], stays on the 48 kHz stereo carrier without a lease.
+/// Returns whether HBR is on.
+pub fn set_on_carrier(carrier: Option<usize>) -> bool {
     use std::io::Write as _;
     clear();
     for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED] {
@@ -224,7 +234,7 @@ pub fn set_on(on: bool) -> bool {
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
     *lease = None;
     let mut wide = false;
-    if on && hbr_available() {
+    if carrier == Some(CHUNK) && hbr_available() {
         match lease_node_matches()
             .and_then(|()| std::fs::OpenOptions::new().write(true).open("/dev/earc_route"))
             .and_then(|mut f| {
@@ -239,9 +249,14 @@ pub fn set_on(on: bool) -> bool {
             Err(e) => crate::sdl::log(&format!("es_carrier: HBR lease failed ({e}); 192 kHz stereo carrier")),
         }
     }
+    CARRIER_CHUNK.store(carrier.unwrap_or(CHUNK) as u32, Ordering::Release);
     WIDE.store(wide, Ordering::Release);
-    ON.store(on, Ordering::Release);
+    ON.store(carrier.is_some(), Ordering::Release);
     wide
+}
+
+pub fn set_on(on: bool) -> bool {
+    set_on_carrier(on.then_some(CHUNK))
 }
 
 /// Drop everything queued (a seek: the bursts belong to a position that no longer exists).
@@ -287,7 +302,8 @@ pub fn es_swap(w: *mut u32) {
     }
     // SAFETY: the C side passes libkadaptor's 40-byte renderer-write argument, words 0..9.
     let size = unsafe { *w.add(2) } as usize;
-    if size != CHUNK {
+    let carrier_size = CARRIER_CHUNK.load(Ordering::Acquire) as usize;
+    if size != carrier_size {
         OTHER.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -296,11 +312,12 @@ pub fn es_swap(w: *mut u32) {
         MISSED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let out_size = carrier_size * scale;
     let Ok(mut current) = CURRENT.lock() else { return };
-    if current.as_ref().is_some_and(|b| b.len() != CHUNK * scale) {
+    if current.as_ref().is_some_and(|b| b.len() != out_size) {
         *current = None;
     }
-    let buf = current.get_or_insert_with(|| vec![0u8; CHUNK * scale].into_boxed_slice());
+    let buf = current.get_or_insert_with(|| vec![0u8; out_size].into_boxed_slice());
     buf.fill(0);
     for (at, part) in &chunk {
         let at = *at as usize;
@@ -313,12 +330,12 @@ pub fn es_swap(w: *mut u32) {
     // On HBR the write grows 4x; LG's ES renderer takes it (measured with the shim on the C1).
     unsafe {
         *w = buf.as_ptr() as usize as u32;
-        *w.add(2) = (CHUNK * scale) as u32;
+        *w.add(2) = out_size as u32;
     }
     let n = SWAPPED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_multiple_of(250) {
         crate::sdl::log(&format!(
-            "es_carrier: {n} DD+ bursts replaced (queued {}, dropped {}, missed {}, retried {}, other sizes {}, core-only frames {})",
+            "es_carrier: {n} bursts replaced (size {out_size}, queued {}, dropped {}, missed {}, retried {}, other sizes {}, core-only frames {})",
             QUEUE.lock().map_or(0, |q| q.len()),
             DROPPED.load(Ordering::Relaxed),
             MISSED.load(Ordering::Relaxed),
@@ -342,7 +359,8 @@ pub fn es_swap_done(w: *const u32, ret: i32) {
     }
     // SAFETY: the same 40-byte argument the C side passed to `es_swap`.
     let size = unsafe { *w.add(2) } as usize;
-    if size != CHUNK && size != CHUNK * HBR && SEEN.fetch_add(1, Ordering::Relaxed) < 10 {
+    let carrier_size = CARRIER_CHUNK.load(Ordering::Acquire) as usize;
+    if size != carrier_size && size != carrier_size * HBR && SEEN.fetch_add(1, Ordering::Relaxed) < 10 {
         crate::sdl::log(&format!("es_carrier: unexpected ES write size {size} ret {ret}"));
     }
 }
@@ -651,10 +669,10 @@ pub fn dts_core_packet(packet: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     })
 }
 
-/// One 48 kHz DTS core frame as an IEC 61937 burst, little-endian S16 stereo: the bytes FFmpeg's spdif muxer writes. A
-/// receiver on optical or ARC sees the original DTS bitstream; nothing is decoded. `None` when the core is not 48 kHz,
-/// has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
-pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
+/// One 48 kHz DTS core frame as an IEC 61937 burst, big-endian (matching LG's ES renderer). Returns the burst's
+/// non-zero header + payload bytes and its full repetition period (2048, 4096 or 8192 bytes). `None` when the core
+/// is not 48 kHz, has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
+fn dts_iec61937_be(core: &[u8]) -> Option<(Vec<u8>, usize)> {
     if core.len() < 9 || core[..4] != [0x7f, 0xfe, 0x80, 0x01] || (core[8] >> 2) & 0x0f != 13 {
         return None;
     }
@@ -667,19 +685,96 @@ pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
     };
     let period = blocks << 7;
     let len = core.len();
-    if len + (len & 1) > period - 8 {
+    let padded = (len + 1) & !1;
+    if padded > period - 8 {
         return None;
     }
-    let mut out = vec![0u8; period];
-    out[..2].copy_from_slice(&0xf872u16.to_le_bytes());
-    out[2..4].copy_from_slice(&0x4e1fu16.to_le_bytes());
-    out[4..6].copy_from_slice(&kind.to_le_bytes());
-    out[6..8].copy_from_slice(&(((len + 1) & !1) as u16 * 8).to_le_bytes());
-    for (i, pair) in core.chunks(2).enumerate() {
-        out[8 + 2 * i] = pair.get(1).copied().unwrap_or(0);
-        out[9 + 2 * i] = pair[0];
+    let mut out = vec![0u8; 8 + padded];
+    out[..4].copy_from_slice(&[0xf8, 0x72, 0x4e, 0x1f]);
+    out[4..6].copy_from_slice(&kind.to_be_bytes());
+    out[6..8].copy_from_slice(&((padded as u16) * 8).to_be_bytes());
+    out[8..8 + len].copy_from_slice(core);
+    Some((out, period))
+}
+
+/// One 48 kHz DTS core frame as an IEC 61937 burst, little-endian S16 stereo: the bytes FFmpeg's spdif muxer writes. A
+/// receiver on optical or ARC sees the original DTS bitstream; nothing is decoded. `None` when the core is not 48 kHz,
+/// has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
+pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, period) = dts_iec61937_be(core)?;
+    for pair in out.as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
     }
+    out.resize(period, 0);
     Some(out)
+}
+
+/// Packs 48 kHz DTS core frames into 6144-byte AC-3 carrier chunks (three 512-sample / 2048-byte bursts per 32 ms
+/// carrier frame, or continuous framing across chunks for 1024/2048-sample cores).
+#[derive(Default)]
+pub struct CorePacker {
+    chunk: Chunk,
+    filled: usize,
+    first_pts: Option<i64>,
+    next_pts: Option<i64>,
+}
+
+impl CorePacker {
+    fn push_bytes(&mut self, mut b: &[u8], emitted: &mut usize) {
+        while !b.is_empty() {
+            let n = (AC3_CHUNK - self.filled).min(b.len());
+            match self.chunk.last_mut() {
+                Some((at, v)) if *at as usize + v.len() == self.filled => v.extend_from_slice(&b[..n]),
+                _ => self.chunk.push((self.filled as u32, b[..n].to_vec())),
+            }
+            self.filled += n;
+            b = &b[n..];
+            if self.filled == AC3_CHUNK {
+                push(std::mem::take(&mut self.chunk));
+                self.filled = 0;
+                *emitted += 1;
+            }
+        }
+    }
+
+    fn push_zeros(&mut self, mut n: usize, emitted: &mut usize) {
+        while n > 0 {
+            let k = (AC3_CHUNK - self.filled).min(n);
+            self.filled += k;
+            n -= k;
+            if self.filled == AC3_CHUNK {
+                push(std::mem::take(&mut self.chunk));
+                self.filled = 0;
+                *emitted += 1;
+            }
+        }
+    }
+
+    /// Add one DTS or DTS-HD packet; returns the carrier timestamps of every 6144-byte chunk it completed.
+    pub fn frame(&mut self, packet: &[u8], pts: i64) -> Result<Vec<i64>, ()> {
+        let core = dts_core_packet(packet).ok_or(())?;
+        let (burst, period) = dts_iec61937_be(&core).ok_or(())?;
+        if self.first_pts.is_none() {
+            self.first_pts = Some(pts);
+        }
+        let mut emitted = 0usize;
+        self.push_bytes(&burst, &mut emitted);
+        self.push_zeros(period - burst.len(), &mut emitted);
+        let mut out = Vec::with_capacity(emitted);
+        for _ in 0..emitted {
+            let first = self.first_pts.take().unwrap_or(pts);
+            let t = match self.next_pts {
+                Some(next) if (first - next).abs() <= REANCHOR_NS => next,
+                _ => first,
+            };
+            self.next_pts = Some(t + FRAME_NS);
+            out.push(t);
+            if self.filled > 0 {
+                self.first_pts = self.next_pts;
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ---- which route a title takes ------------------------------------------------------------------------------------
@@ -689,11 +784,13 @@ pub fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
 pub enum Mode {
     /// Not at all: the audio is sent or converted as for any film.
     Off,
-    /// DTS, DTS-HD and DTS:X as type IV bursts on the DD+ carrier.
+    /// DTS, DTS-HD and DTS:X as type IV bursts on the 192 kHz DD+ carrier (eARC).
     Dts,
-    /// The DTS core as IEC 61937 in a stereo PCM stream.
+    /// The DTS core as IEC 61937 bursts on the 48 kHz AC-3 carrier (plain ARC / optical).
+    DtsCoreAc3,
+    /// The DTS core as IEC 61937 in a stereo PCM stream (fallback when the ES carrier gets no writes).
     DtsCore,
-    /// TrueHD (Atmos) as MAT bursts on the HBR carrier.
+    /// TrueHD (Atmos) as MAT bursts on the HBR carrier (eARC + earc_route).
     TrueHd,
 }
 
@@ -705,20 +802,46 @@ pub enum Kind {
     TrueHd,
 }
 
+/// What kind of external receiver link is active on the TV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    None = 0,
+    /// Plain HDMI ARC (eARC off) or optical: 48 kHz IEC 61937 (DTS core, AC-3).
+    Spdif = 1,
+    /// HDMI eARC (or ARC on a TV where `sndout` cannot be read): 192 kHz DD+ / HBR carriers.
+    Earc = 2,
+}
+
+impl Link {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Spdif,
+            2 => Self::Earc,
+            _ => Self::None,
+        }
+    }
+}
+
 static SETTING: AtomicBool = AtomicBool::new(false);
-static RECEIVER: AtomicBool = AtomicBool::new(false);
+static LINK: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the owner's switch, and reads the TV's sound output now: the audio only goes unconverted to ARC or optical.
 /// TV speakers, headphones and Bluetooth would play the bursts as full-scale noise, so nothing counts as a receiver
 /// until the TV has said so.
 pub fn configure(setting: bool) {
     SETTING.store(setting, Ordering::Release);
-    RECEIVER.store(setting && sound_output_is_receiver(), Ordering::Release);
+    let link = if setting { detect_link() } else { Link::None };
+    LINK.store(link as u8, Ordering::Release);
 }
 
-fn sound_output_is_receiver() -> bool {
-    if std::env::var_os("FILM_RECEIVER").is_some() {
-        return true; // a desktop run (tools/film-sim.sh)
+fn detect_link() -> Link {
+    if let Some(val) = std::env::var_os("FILM_RECEIVER") {
+        // a desktop run (tools/film-sim.sh)
+        return if val == "spdif" || val == "arc" {
+            Link::Spdif
+        } else {
+            Link::Earc
+        };
     }
     let out = std::process::Command::new("/usr/bin/luna-send")
         .args([
@@ -734,43 +857,76 @@ fn sound_output_is_receiver() -> bool {
     let reply = out
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let found = receiver_in(&reply);
+    let sndout = std::fs::read_to_string("/proc/lgtv-driver/audio/sndout").ok();
+    let link = receiver_link(&reply, sndout.as_deref());
     crate::sdl::log(&format!(
         "lossless: sound output {}",
-        if found {
-            "is a receiver"
-        } else {
-            "is not an ARC or optical receiver"
+        match link {
+            Link::Earc => "is an eARC receiver",
+            Link::Spdif => "is an ARC/optical receiver (DTS core)",
+            Link::None => "is not an ARC or optical receiver",
         }
     ));
-    found
+    link
+}
+
+/// True when LG's `/proc/lgtv-driver/audio/sndout` explicitly reports `EArcOnOff=Off` in its `[EARC]` section.
+fn earc_is_off(sndout: &str) -> bool {
+    let mut in_earc = false;
+    for line in sndout.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            in_earc = line == "[EARC]";
+        } else if in_earc && line == "EArcOnOff=Off" {
+            return true;
+        }
+    }
+    false
 }
 
 /// `{"returnValue":true,"soundOutput":"external_arc",...}`: HDMI ARC / eARC or optical, the links that carry an IEC 61937
-/// bitstream to an external decoder.
-fn receiver_in(reply: &str) -> bool {
+/// bitstream to an external decoder. Optical and plain ARC (`EArcOnOff=Off`) cannot carry 192 kHz DTS-HD or HBR.
+fn receiver_link(reply: &str, sndout: Option<&str>) -> Link {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(reply) else {
-        return false;
+        return Link::None;
     };
-    v["returnValue"] == true && matches!(v["soundOutput"].as_str(), Some("external_arc" | "external_optical"))
+    if v["returnValue"] != true {
+        return Link::None;
+    }
+    match v["soundOutput"].as_str() {
+        Some("external_optical") => Link::Spdif,
+        Some("external_arc") => {
+            if sndout.is_some_and(earc_is_off) {
+                Link::Spdif
+            } else {
+                Link::Earc
+            }
+        }
+        _ => Link::None,
+    }
 }
 
 /// Whether a DTS track can be played at all (it is not decoded by the TV, so otherwise the server converts the film).
 pub fn dts_possible() -> bool {
-    RECEIVER.load(Ordering::Acquire)
+    LINK.load(Ordering::Acquire) != Link::None as u8
 }
 
-/// The route for a track, before the run starts. `Dts` and `TrueHd` take the carrier (and, with the HBR lease, widen it),
-/// which switches the swapping on: call it before the pipeline loads, and drop the guard when the run ends.
+/// The route for a track, before the run starts. `Dts` and `TrueHd` take the 192 kHz DD+ carrier (widening it with the
+/// HBR lease on eARC), and `DtsCoreAc3` takes the 48 kHz AC-3 carrier on plain ARC / optical. Call before the pipeline
+/// loads, and drop the guard when the run ends.
 pub fn arm(kind: Kind) -> (Mode, Armed) {
-    let receiver = RECEIVER.load(Ordering::Acquire);
-    let mode = match kind {
-        Kind::Dts if receiver && available() => Mode::Dts,
-        Kind::Dts if receiver => Mode::DtsCore,
-        Kind::TrueHd if receiver && available() && hbr_available() => Mode::TrueHd,
+    let link = Link::from_u8(LINK.load(Ordering::Acquire));
+    let mode = match (kind, link) {
+        (Kind::Dts, Link::Earc) if available() => Mode::Dts,
+        (Kind::Dts, Link::Spdif) if available() => Mode::DtsCoreAc3,
+        (Kind::Dts, Link::Earc | Link::Spdif) => Mode::DtsCore,
+        (Kind::TrueHd, Link::Earc) if available() && hbr_available() => Mode::TrueHd,
         _ => Mode::Off,
     };
-    let wide = matches!(mode, Mode::Dts | Mode::TrueHd) && set_on(true);
+    let wide = match mode {
+        Mode::Dts | Mode::TrueHd => set_on_carrier(Some(CHUNK)),
+        Mode::DtsCoreAc3 => set_on_carrier(Some(AC3_CHUNK)),
+        Mode::Off | Mode::DtsCore => false,
+    };
     if mode == Mode::TrueHd && !wide {
         // The lease failed: MAT does not fit the 192 kHz stereo link.
         set_on(false);
@@ -1083,12 +1239,24 @@ mod tests {
 
     #[test]
     fn only_arc_and_optical_are_a_receiver() {
-        assert!(super::receiver_in(
-            r#"{"returnValue":true,"soundOutput":"external_arc","lastSoundOutput":"tv_speaker"}"#
-        ));
-        assert!(super::receiver_in(
-            r#"{"returnValue":true,"soundOutput":"external_optical"}"#
-        ));
+        let arc_reply = r#"{"returnValue":true,"soundOutput":"external_arc","lastSoundOutput":"tv_speaker"}"#;
+        let opt_reply = r#"{"returnValue":true,"soundOutput":"external_optical"}"#;
+        let earc_off = "[ARC]
+ArcOnOff=1
+
+[EARC]
+EArcOnOff=Off
+";
+        let earc_on = "[ARC]
+ArcOnOff=1
+
+[EARC]
+EArcOnOff=On
+";
+        assert_eq!(super::receiver_link(arc_reply, Some(earc_on)), super::Link::Earc);
+        assert_eq!(super::receiver_link(arc_reply, None), super::Link::Earc);
+        assert_eq!(super::receiver_link(arc_reply, Some(earc_off)), super::Link::Spdif);
+        assert_eq!(super::receiver_link(opt_reply, Some(earc_on)), super::Link::Spdif);
         for no in [
             r#"{"returnValue":true,"soundOutput":"tv_speaker"}"#,
             r#"{"returnValue":true,"soundOutput":"bt_soundbar"}"#,
@@ -1096,17 +1264,49 @@ mod tests {
             r#"{"soundOutput":"external_arc"}"#,
             "not json",
         ] {
-            assert!(!super::receiver_in(no), "{no}");
+            assert_eq!(super::receiver_link(no, Some(earc_on)), super::Link::None, "{no}");
         }
+    }
+
+    #[test]
+    fn core_packer_packs_three_dts_core_frames_into_one_ac3_chunk() {
+        let _g = globals();
+        super::set_on_carrier(Some(super::AC3_CHUNK));
+        let mut core = vec![0x5au8; 1003];
+        core[..4].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01]);
+        // 16 blocks (512 samples -> 2048 B), FSIZE = 1002 (1003 bytes -> 0x3ea)
+        core[4] = 0xfc;
+        core[5] = 0x3c | ((1002 >> 12) & 3) as u8;
+        core[6] = ((1002 >> 4) & 0xff) as u8;
+        core[7] = ((1002 & 0x0f) << 4) as u8;
+        core[8] = 13 << 2; // 48 kHz
+        let mut cp = super::CorePacker::default();
+        assert_eq!(cp.frame(&core, 100), Ok(vec![]));
+        assert_eq!(cp.frame(&core, 10_666_766), Ok(vec![]));
+        assert_eq!(cp.frame(&core, 21_333_433), Ok(vec![100]));
+        let mut w = [0u32; 10];
+        w[2] = super::AC3_CHUNK as u32;
+        w[8] = 1;
+        super::es_swap(w.as_mut_ptr());
+        let cur = super::CURRENT.lock().unwrap();
+        let buf = cur.as_deref().unwrap();
+        assert_eq!(buf.len(), super::AC3_CHUNK);
+        for i in 0..3 {
+            let b = &buf[i * 2048..(i + 1) * 2048];
+            assert_eq!(b[..8], [0xf8, 0x72, 0x4e, 0x1f, 0x00, 0x0b, 0x1f, 0x60]);
+            assert_eq!(b[8..8 + core.len()], core[..]);
+        }
+        drop(cur);
+        super::set_on(false);
     }
 
     #[test]
     fn a_track_takes_the_route_its_receiver_allows() {
         let _g = globals();
         super::UNAVAILABLE.store(false, std::sync::atomic::Ordering::Relaxed);
-        super::RECEIVER.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::LINK.store(super::Link::None as u8, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(super::arm(super::Kind::Dts).0, super::Mode::Off, "no receiver");
-        super::RECEIVER.store(true, std::sync::atomic::Ordering::Relaxed);
+        super::LINK.store(super::Link::Earc as u8, std::sync::atomic::Ordering::Relaxed);
         {
             let (m, _a) = super::arm(super::Kind::Dts);
             assert_eq!(m, super::Mode::Dts);
@@ -1119,6 +1319,21 @@ mod tests {
             "no HBR lease node on a desktop"
         );
         assert_eq!(super::arm(super::Kind::Other).0, super::Mode::Off);
+        super::LINK.store(super::Link::Spdif as u8, std::sync::atomic::Ordering::Relaxed);
+        {
+            let (m, _a) = super::arm(super::Kind::Dts);
+            assert_eq!(m, super::Mode::DtsCoreAc3);
+            assert!(super::on());
+            assert_eq!(
+                super::CARRIER_CHUNK.load(std::sync::atomic::Ordering::Relaxed),
+                super::AC3_CHUNK as u32
+            );
+        }
+        assert_eq!(
+            super::arm(super::Kind::TrueHd).0,
+            super::Mode::Off,
+            "plain ARC/optical never arms TrueHD"
+        );
         super::UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             super::arm(super::Kind::Dts).0,
@@ -1126,6 +1341,6 @@ mod tests {
             "the carrier proved not to work"
         );
         super::UNAVAILABLE.store(false, std::sync::atomic::Ordering::Relaxed);
-        super::RECEIVER.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::LINK.store(super::Link::None as u8, std::sync::atomic::Ordering::Relaxed);
     }
 }
