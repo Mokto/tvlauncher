@@ -85,6 +85,8 @@ The built-in player uses LG’s hardware decoder when the TV supports the stream
 
 The optional receiver path is **passthrough, not decoding**: it swaps the audio bursts produced by LG’s pipeline while LG keeps the playback clock. It supports DTS and DTS-HD MA; **TrueHD (including Atmos), DTS:X and high-bitrate DTS-HD MA** need the optional high-bitrate eARC kernel module. Without the module, TrueHD falls back to AC-3 and DTS tracks can fall back to a lower-rate stream or the DTS core.
 
+On a TV whose own decoder takes DTS (the TV names DTS in its `tv.model.edidType` setting), DTS, DTS-HD MA and DTS:X tracks go to LG’s player as they are, without this setting: LG decodes them, or passes them to a receiver when Digital Sound Output is Pass Through. The swap is then used for TrueHD only.
+
 Enable **Profiles → [profile] → Playback → Lossless audio to a receiver** and set LG’s **Digital Sound Output** to **Pass Through**. The module is separate, under **This TV → Receiver setup**. It checks the running kernel before loading.
 
 - **LG C1, 03.53.45:** The author verified tvlauncher’s passthrough on a receiver. [Native Jelly PR #46](https://github.com/sostk/native-jelly/pull/46) documents the original implementation and receiver tests.
