@@ -5,7 +5,7 @@
 //! (GPL-3.0).
 use super::convert::{self, Converter};
 use super::dolby::{self, Dv7, Sei};
-use super::lossless::{self, Kind, Mat, Mode, Packer};
+use super::lossless::{self, CorePacker, Kind, Mat, Mode, Packer};
 use super::range::{Range, Stop};
 use super::*;
 use crate::sdl::log;
@@ -1232,7 +1232,7 @@ unsafe fn run(
         _ => None,
     };
     lossless::clear();
-    let (mut packer, mut mat) = (Packer::default(), Mat::default());
+    let (mut packer, mut core_packer, mut mat) = (Packer::default(), CorePacker::default(), Mat::default());
     if a_how == How::No && lossless == Mode::Off {
         return Err("the TV cannot decode that audio".into());
     }
@@ -1262,6 +1262,7 @@ unsafe fn run(
     let pkt = (f.av_packet_alloc)();
     let a_codec = match (lossless, a_how) {
         (Mode::Dts | Mode::TrueHd, _) => Some(Codec::Eac3),
+        (Mode::DtsCoreAc3, _) => Some(Codec::Ac3),
         (Mode::DtsCore, _) => Some(Codec::Pcm),
         (_, How::Direct(c)) => Some(c),
         _ => Some(Codec::Ac3),
@@ -1388,6 +1389,20 @@ unsafe fn run(
                                 }
                             }
                             Err(()) => break Err("A TrueHD unit cannot be packed for the receiver link.".into()),
+                        },
+                        _ if lossless == Mode::DtsCoreAc3 => match core_packer.frame(data, pts) {
+                            Ok(times) => {
+                                for t in times {
+                                    audios += 1;
+                                    alive &= q.push(Feed::Au(Au {
+                                        video: false,
+                                        key: true,
+                                        pts_ns: (t - b).max(0),
+                                        data: lossless::SILENT_AC3.to_vec(),
+                                    }));
+                                }
+                            }
+                            Err(()) => break Err("The DTS core does not fit an IEC 61937 burst.".into()),
                         },
                         _ if lossless == Mode::DtsCore => {
                             let Some(burst) = lossless::dts_core_packet(data).and_then(|c| lossless::dts_iec61937(&c))
