@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0](https://github.com/Mokto/tvlauncher/compare/v0.7.0...v0.8.0) (2026-12-14)
+
+
+### Features
+
+* **lossless:** log LG's renderer requests when the carrier gets no write ([#43](https://github.com/Mokto/tvlauncher/issues/43)) ([0e2ec3f](https://github.com/Mokto/tvlauncher/commit/0e2ec3fc4fddedbe0fae78a3c6d2e818186a0db7))
+* **player:** faster hold seek and subtler chapter marks ([#49](https://github.com/Mokto/tvlauncher/issues/49)) ([17abde6](https://github.com/Mokto/tvlauncher/commit/17abde6455f79673e20b8b2812dc28aae60b5af5))
+* **player:** send DTS as it is to a TV whose decoder takes it ([#47](https://github.com/Mokto/tvlauncher/issues/47)) ([a57451f](https://github.com/Mokto/tvlauncher/commit/a57451fcfd6d7239775b3dd19c35baab335725cd))
+
+
+### Bug Fixes
+
+* **player:** keep movie and episode backdrops sharp while loading ([#50](https://github.com/Mokto/tvlauncher/issues/50)) ([b471b9e](https://github.com/Mokto/tvlauncher/commit/b471b9e8e4d957b4823ebdd3823ec97c7615e6e6))
+
 ## [0.7.0](https://github.com/Mokto/tvlauncher/compare/v0.6.0...v0.7.0) (2026-12-03)
 
 
