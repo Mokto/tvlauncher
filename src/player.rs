@@ -438,10 +438,11 @@ fn payload_base(app: &str, window: &str, video: Codec, audio: Option<Codec>) -> 
     format!(
         r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{app}","windowId":"{window}","externalStreamingInfo":{{"contents":{{"codec":{{{codec}}},"esInfo":{{"pauseAtDecodeTime":false,"ptsToDecode":0,"seperatedPTS":true}},"format":"RAW","provider":"tvlauncher"{pcm}}},"streamQualityInfo":true,"audioSync":true,"restartStreaming":false,"bufferingCtrInfo":{{"bufferMaxLevel":0,"bufferMinLevel":0,"preBufferByte":0,"qBufferLevelAudio":0,"qBufferLevelVideo":0,"srcBufferLevelAudio":{{"minimum":1,"maximum":1048576}},"srcBufferLevelVideo":{{"minimum":1,"maximum":8388608}}}}}},"needAudio":{},"queryPosition":false,"lowDelayMode":false,"transmission":{{"contentsType":"LIVE"}},"adaptiveStreaming":{{"audioOnly":false,"maxWidth":{w},"maxHeight":{h},"maxFrameRate":60}}}}}}]}}"#,
         audio.is_some(),
-        pcm = if audio == Some(Codec::Pcm) {
-            r#","pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#
-        } else {
-            ""
+        pcm = match audio {
+            Some(Codec::Pcm) => r#","pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#.to_string(),
+            // As Kodi's webOS pipeline declares it (`MediaPipelineWebOS.cpp`).
+            Some(Codec::Dts(ch)) => format!(r#","dtsInfo":{{"channels":{ch},"frequency":48}}"#),
+            _ => String::new(),
         },
     )
 }
@@ -905,6 +906,16 @@ mod tests {
         for a in [Codec::Ac3, Codec::Eac3, Codec::Aac] {
             assert!(!payload("a", "w", Codec::H264, Some(a)).contains("pcmInfo"));
         }
+    }
+
+    #[test]
+    fn native_dts_is_declared_with_its_channels() {
+        let p = payload("a", "w", Codec::H265, Some(Codec::Dts(8)));
+        let v: serde_json::Value = serde_json::from_str(&p).unwrap();
+        let c = &v["args"][0]["option"]["externalStreamingInfo"]["contents"];
+        assert_eq!(c["codec"]["audio"], "DTS");
+        assert_eq!(c["dtsInfo"], serde_json::json!({"channels":8,"frequency":48}));
+        assert!(c["pcmInfo"].is_null());
     }
 
     #[test]

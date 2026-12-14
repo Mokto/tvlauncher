@@ -561,6 +561,7 @@ unsafe fn read_info(f: &Fns, fmt: *mut AVFormatContext) -> Info {
                     "aac" => How::Direct(Codec::Aac),
                     "ac3" => How::Direct(Codec::Ac3),
                     "eac3" => How::Direct(Codec::Eac3),
+                    "dts" if lossless::dts_native() => How::Direct(Codec::Dts(ch.clamp(1, 8) as u8)),
                     "truehd" | "mlp" | "flac" | "alac" | "vorbis" | "pcm_s16le" | "pcm_s16be" | "pcm_s24le"
                     | "pcm_s24be" | "pcm_s32le" | "pcm_bluray" | "pcm_dvd" => {
                         if convert::can_convert(cp) {

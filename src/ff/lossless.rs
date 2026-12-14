@@ -716,6 +716,45 @@ pub fn configure(setting: bool) {
     RECEIVER.store(setting && sound_output_is_receiver(), Ordering::Release);
 }
 
+/// Whether LG's own decoder takes DTS (2022 sets and later; the C1 has none): the track then goes to LG as it is, which
+/// decodes it or passes it to a receiver, and the carrier is not used. Kodi's webOS pipeline asks the same way
+/// (`WebOSTVPlatformConfig::SupportsDTS`).
+pub fn dts_native() -> bool {
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        let out = std::process::Command::new("/usr/bin/luna-send")
+            .args([
+                "-n",
+                "1",
+                "-w",
+                "3000",
+                "luna://com.webos.service.config/getConfigs",
+                r#"{"configNames":["tv.model.edidType"]}"#,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output();
+        let reply = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let native = dts_in(&reply);
+        crate::sdl::log(&format!(
+            "lossless: the TV {} DTS ({})",
+            if native { "decodes" } else { "does not decode" },
+            reply.trim()
+        ));
+        native
+    })
+}
+
+/// The `getConfigs` reply names DTS in `tv.model.edidType`.
+fn dts_in(reply: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(reply).ok().is_some_and(|v| {
+        v["configs"]["tv.model.edidType"]
+            .as_str()
+            .is_some_and(|t| t.to_lowercase().contains("dts"))
+    })
+}
+
 fn sound_output_is_receiver() -> bool {
     if std::env::var_os("FILM_RECEIVER").is_some() {
         return true; // a desktop run (tools/film-sim.sh)
@@ -765,6 +804,7 @@ pub fn dts_possible() -> bool {
 pub fn arm(kind: Kind) -> (Mode, Armed) {
     let receiver = RECEIVER.load(Ordering::Acquire);
     let mode = match kind {
+        Kind::Dts if dts_native() => Mode::Off,
         Kind::Dts if receiver && available() => Mode::Dts,
         Kind::Dts if receiver => Mode::DtsCore,
         Kind::TrueHd if receiver && available() && hbr_available() => Mode::TrueHd,
@@ -924,6 +964,18 @@ mod tests {
         super::es_swap(w.as_mut_ptr());
         assert_ne!(super::CURRENT.lock().unwrap().as_deref().unwrap()[20], first);
         super::set_on(false);
+    }
+
+    #[test]
+    fn dts_is_native_when_the_edid_type_names_it() {
+        assert!(super::dts_in(
+            r#"{"configs":{"tv.model.edidType":"DTS"},"returnValue":true}"#
+        ));
+        assert!(!super::dts_in(
+            r#"{"configs":{"tv.model.edidType":"dolby"},"returnValue":true}"#
+        ));
+        assert!(!super::dts_in(r#"{"returnValue":false}"#));
+        assert!(!super::dts_in(""));
     }
 
     #[test]
