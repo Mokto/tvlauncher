@@ -306,7 +306,7 @@ impl Osd {
                 let (id, series) = (it.id.clone(), it.series.clone());
                 std::thread::spawn(move || {
                     let art = backdrop_file(&root, pre, base.as_deref(), &id, series.as_deref());
-                    let _ = tx.send(art.and_then(|p| Surf::load(&p)).and_then(|s| blur(&s)));
+                    let _ = tx.send(art.and_then(|p| Surf::load(&p)));
                 });
                 rx
             }),
@@ -410,7 +410,8 @@ impl Osd {
             if a < 1.0 {
                 g.fill(base, opacity * (1.0 - a) / (1.0 - opacity * a), SCREEN);
             }
-            g.tint(b, rgb(166, 168, 176), a * opacity);
+            unsafe { SDL_SetTextureBlendMode(b.ptr(), BLENDMODE_BLEND) };
+            g.tint(b, rgb(116, 118, 123), a * opacity);
             g.copy(b, None, SCREEN);
         } else {
             g.fill(base, opacity, SCREEN);
@@ -1630,6 +1631,7 @@ fn draw_over(g: &Gfx, osd: &mut Osd, pos_s: i64, paused: bool, seeking: Option<S
             return osd.draw_loading(g, None, remaining);
         }
         osd.opening_fade = None;
+        osd.backdrop_tex = None;
     }
     let geom = osd.draw(g, pos_s, paused, seeking, over.menu.is_some());
     let bar = geom.as_ref();
@@ -1828,26 +1830,24 @@ pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
         session: String::new(),
     };
     let mut osd = Osd::new(g, &it);
+    let demo = |i| {
+        Surf::load(&format!("{}{}/cache/bg-demo{i}.img", g.root, crate::data::DIR)).and_then(|s| Tex::new(g.ren, &s))
+    };
+    let picture = surface.and_then(|s| Tex::new(g.ren, s));
     if matches!(what, "load" | "load-fade") {
         osd.backdrop = None;
-        let demo = || Surf::load(&format!("{}{}/cache/bg-demo1.img", g.root, crate::data::DIR));
-        osd.backdrop_tex = surface
-            .and_then(blur)
-            .or_else(|| demo().and_then(|s| blur(&s)))
-            .and_then(|s| Tex::new(g.ren, &s))
-            .map(|t| (t, Instant::now() - Duration::from_secs(1)));
-        osd.started -= Duration::from_secs(2);
-        if what == "load-fade" {
-            if let Some(t) = surface.and_then(|s| Tex::new(g.ren, s)) {
-                g.copy(&t, None, SCREEN);
+        let picture = picture.or_else(|| demo(1));
+        let fading = what == "load-fade";
+        if fading {
+            if let Some(t) = &picture {
+                g.copy(t, None, SCREEN);
             }
-            osd.draw_loading(g, Some("Reading the file"), 0.5);
-        } else {
-            osd.draw_loading(g, Some("Reading the file"), 1.0);
         }
+        osd.backdrop_tex = picture.map(|t| (t, Instant::now() - Duration::from_secs(1)));
+        osd.started -= Duration::from_secs(2);
+        osd.draw_loading(g, Some("Reading the file"), if fading { 0.5 } else { 1.0 });
         return;
     }
-    let picture = surface.and_then(|s| Tex::new(g.ren, s));
     let backdrop = picture.as_ref();
     osd.set_buttons(g, &[Btn::Subs, Btn::Audio, Btn::Chapters, Btn::Options, Btn::Info]);
     let look = Look {
@@ -1951,9 +1951,6 @@ pub fn shot(g: &Gfx, what: &str, surface: Option<&Surf>) {
         }]);
         second.update(g, &cues, 1_234_000);
     }
-    let demo = |i| {
-        Surf::load(&format!("{}{}/cache/bg-demo{i}.img", g.root, crate::data::DIR)).and_then(|s| Tex::new(g.ren, &s))
-    };
     let demo_bg = backdrop.is_none().then(|| demo(1)).flatten();
     if let Some(t) = backdrop.or(demo_bg.as_ref()) {
         g.copy(t, None, SCREEN);
