@@ -532,7 +532,8 @@ impl Mat {
             self.spf = 40 << (ratebits & 3);
         }
         if self.spf == 0 {
-            return Err(());
+            // After a seek the first units may come before a major sync: skip to it (at most about 0.1 s).
+            return Ok(Vec::new());
         }
         let anchor = *self.anchor.get_or_insert(pts);
         let input_timing = u16::from_be_bytes([pkt[2], pkt[3]]);
@@ -1082,6 +1083,30 @@ mod tests {
         assert_eq!(got.len(), 40 * super::Stream::SIZE);
         let first_diff = got.iter().zip(&want).position(|(a, b)| a != b);
         assert_eq!(first_diff, None, "differs from ffmpeg at byte {first_diff:?}");
+    }
+
+    /// After a seek the demuxer often starts between two major syncs: those units are skipped, and the timeline
+    /// starts at the first major sync.
+    #[test]
+    fn mat_waits_for_a_major_sync_after_a_seek() {
+        let _g = globals();
+        super::clear();
+        let mut mat = super::Mat::default();
+        let mut pts = Vec::new();
+        for k in 0..230u16 {
+            let mut au = vec![0x11u8; 64];
+            if k == 100 {
+                // 48 kHz: rate bits 0
+                au[4..9].copy_from_slice(&[0xf8, 0x72, 0x6f, 0xba, 0]);
+            }
+            au[2..4].copy_from_slice(&(k * 40).to_be_bytes());
+            let done = mat.au(&au, i64::from(k) * 833_333).unwrap();
+            assert!(k >= 100 || done.is_empty());
+            pts.extend(done);
+        }
+        let start = 100 * 833_333;
+        assert_eq!(pts, vec![start, start + 32_000_000, start + 64_000_000]);
+        assert!(mat.au(&[0; 4], 0).is_err());
     }
 
     #[test]
